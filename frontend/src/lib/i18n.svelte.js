@@ -104,7 +104,6 @@ function load() {
 }
 
 export const messages = {
-  ru,
   en: {
     vmRam: {
       belowMin:
@@ -19664,6 +19663,35 @@ export const messages = {
     },
   },
 };
+
+// --- Fork dictionary layer -------------------------------------------------
+// Upstream keeps en/es/ca inline above; the fork layers its additions
+// (features upstream lacks) and the ru dictionary on top at load time,
+// so this file can be taken verbatim from upstream on every merge.
+import { forkAdditions } from './locales/fork-additions.js';
+
+function deepMerge(base, patch) {
+  const out = Array.isArray(base) ? [...base] : { ...base };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (
+      v && typeof v === 'object' && !Array.isArray(v) &&
+      out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])
+    ) {
+      out[k] = deepMerge(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+for (const loc of ['en', 'es', 'ca']) {
+  messages[loc] = deepMerge(messages[loc], forkAdditions[loc]);
+}
+// ru: upstream's en as the base (keys upstream adds later render in
+// English until translated), overridden by the fork's ru dictionary,
+// which also carries the fork-only feature strings.
+messages.ru = deepMerge(messages.en, ru);
 
 // Initialize the reactive locale AFTER messages so load() can actually
 // read the dictionary (fixes the Temporal Dead Zone bug that made the

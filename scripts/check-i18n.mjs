@@ -72,6 +72,29 @@ for (const lang of ["en", "es", "ca"]) {
   }
 }
 
+// The fork layers its per-locale additions (keys for features upstream
+// lacks) over the inline dictionaries at runtime — see the deepMerge
+// block in i18n.svelte.js. Merge the same patch here so keys used by
+// fork components count as defined.
+import { forkAdditions } from "../frontend/src/lib/locales/fork-additions.js";
+function deepMerge(base, patch) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (
+      v && typeof v === "object" && !Array.isArray(v) &&
+      out[k] && typeof out[k] === "object" && !Array.isArray(out[k])
+    ) {
+      out[k] = deepMerge(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+for (const lang of ["en", "es", "ca"]) {
+  if (forkAdditions[lang]) dicts[lang] = deepMerge(dicts[lang], forkAdditions[lang]);
+}
+
 const keys = Object.fromEntries(
   Object.entries(dicts).map(([l, d]) => [l, flatKeys(d)]),
 );

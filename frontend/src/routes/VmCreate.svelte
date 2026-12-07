@@ -207,6 +207,9 @@
     network = BRIDGE_NAME_RE.test(v) && v !== '.' && v !== '..' && !v.includes('..') ? v : '';
   }
   let iso = $state('');
+  // Install mode (fork): boot from cdrom first; after the first shutdown
+  // the ISO is ejected and boot order goes back to disk automatically.
+  let installMode = $state(false);
   let loading = $state(false);
   let error = $state('');
   let pools = $state([]);
@@ -279,7 +282,7 @@
   const VIDEO_FALLBACKS = ['qxl', 'virtio', 'vmvga', 'vga'];
   const NETWORK_FALLBACKS = ['e1000e', 'virtio', 'rtl8139', 'e1000'];
   const AUDIO_FALLBACKS = ['ich9', 'ac97', 'es1370', 'none'];
-  const DISKBUS_FALLBACKS = ['sata', 'virtio', 'scsi', 'ide'];
+  const DISKBUS_FALLBACKS = ['sata', 'virtio', 'scsi', 'ide', 'nvme'];
 
   function applyOsPreset(presetId) {
     selectedOsPreset = presetId;
@@ -1153,6 +1156,9 @@
     { value: 'sata', label: 'SATA' },
     { value: 'scsi', label: 'SCSI' },
     { value: 'ide', label: 'IDE' },
+    // NVMe namespaces (fork): the lowest-latency bus for NVMe-backed
+    // storage; libvirt requires ns-style target devs (nvme0n1).
+    { value: 'nvme', label: 'NVMe' },
   ]);
 
   const diskFormatOptions = $derived([
@@ -1683,6 +1689,7 @@
             network,
             network_model: networkModel,
             iso: iso || undefined,
+            install_mode: iso && installMode ? true : undefined,
             os_type: osType,
             os_version: osVersion,
             chipset,
@@ -2268,6 +2275,14 @@
                     {/each}
                   </select>
                 </SettingRow>
+                {#if iso}
+                  <SettingRow
+                    label={t('vmCreate.installMode')}
+                    helper={t('vmCreate.installModeHelper')}
+                  >
+                    <Switch bind:checked={installMode} ariaLabel={t('vmCreate.installMode')} />
+                  </SettingRow>
+                {/if}
               {/if}
               {#if isRemoteKvmTarget && !loadingTargetInventory}
                 {#if remoteIsosError}

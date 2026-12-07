@@ -55,6 +55,7 @@
 
   let hostPoolsDir = $state('/opt/webkvm/pools');
   let showCreatePool = $state(false);
+  let createPoolPreset = $state(null);
 
   // Per-tab state
   let selectedDiskPool = $state('');
@@ -291,6 +292,21 @@
           <Icon name="plus" size={13} class="mr-1" />
           {t('storage.createPool')}
         </Button>
+        <!-- Register an existing folder as an external ISO catalog
+             (fork): files stay where they are, nothing is copied. -->
+        <Button
+          size="sm"
+          variant="outline"
+          class="!h-8 !text-xs"
+          onclick={() => {
+            createPoolPreset = { purpose: 'iso', location: 'custom' };
+            showCreatePool = true;
+          }}
+          title={t('storage.addIsoCatalogHint')}
+        >
+          <Icon name="folder-open" size={13} class="mr-1" />
+          {t('storage.addIsoCatalog')}
+        </Button>
       {/if}
     </div>
   </div>
@@ -442,6 +458,7 @@
         {breakdownByPool}
         {hostPoolsDir}
         bind:showCreatePool
+        bind:createPoolPreset
         onOpenPool={openPoolInTab}
         onRefresh={load}
         {askConfirm}

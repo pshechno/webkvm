@@ -12,9 +12,22 @@
 
   let {
     open = $bindable(false),
+    // preset (fork): { purpose, location } applied whenever the dialog
+    // opens — the "Add ISO catalog" button prefills purpose=iso +
+    // location=custom so an operator-selected existing folder becomes
+    // an external catalog (webkvm neither copies nor deletes its files).
+    preset = null,
     hostPoolsDir = '/opt/webkvm/pools',
     onCreated = () => {},
   } = $props();
+
+  $effect(() => {
+    if (open && preset) {
+      if (preset.purpose) poolPurpose = preset.purpose;
+      if (preset.location) poolLocation = preset.location;
+      if (preset.kind) poolKind = preset.kind;
+    }
+  });
 
   let poolName = $state('');
   let poolPath = $state('');

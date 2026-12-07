@@ -166,8 +166,14 @@ function walk(dir, out = []) {
   return out;
 }
 
+// Locale dictionary files are translations by definition; the fork
+// keeps its per-locale additions in lib/locales/ (en/es/ca patches and
+// the ru dictionary), so they are excluded like i18n.svelte.js itself.
 const files = walk(src).filter(
-  (f) => !f.endsWith(path.join('lib', 'i18n.svelte.js')) && !/\.(dom\.)?test\.js$/.test(f)
+  (f) =>
+    !f.endsWith(path.join('lib', 'i18n.svelte.js')) &&
+    !f.includes(path.join('lib', 'locales')) &&
+    !/\.(dom\.)?test\.js$/.test(f)
 );
 
 let count = 0;

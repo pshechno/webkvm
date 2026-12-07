@@ -261,6 +261,10 @@
   let cName = $state('');
   let cPool = $state('webkvm-disks');
   let cLinked = $state(false);
+  // Keep the source MACs in the clone (fork): useful when the clone
+  // replaces the original (same MAC → same DHCP lease, RDP/bookmarks).
+  // WARNING: never run both at once with identical MACs.
+  let cKeepMAC = $state(false);
 
   // Move-storage state. Unlike a clone this produces no new instance:
   // the same VM ends up with its disks in a different pool.
@@ -1235,7 +1239,9 @@
   }
 
   async function revertSnapshot(sid) {
-    if (!requireShutoff(t('vmDetail.requireShutoffRevertingSnapshot'))) return;
+    // No shutoff gate (fork): the backend reverts a running VM — a
+    // memory snapshot reverts live; a disk-only one lets libvirt stop
+    // the VM itself (it stays off afterwards).
     askConfirm({
       title: t('vmDetail.revertSnapshotTitle'),
       description: t('vmDetail.revertSnapshotDesc'),
@@ -1254,6 +1260,28 @@
         }
       },
     });
+  }
+
+  // Clone a snapshot's state up as a NEW VM (fork): the source VM and
+  // its current state stay untouched. Answers 202 + {job}; the job does
+  // the full qcow2 export, so it can take a while.
+  async function cloneFromSnapshot(sid, opts) {
+    actionLoading = 'snapclone';
+    try {
+      const res = await api.cloneFromSnapshot(vmId, sid, opts, vmNode, vmHvSel);
+      const cloned = await api.waitJob(res.job, {
+        title: `${t('vms.cloneFromSnapshot')}: ${sid} -> ${opts.name}`,
+        kind: 'clone',
+      });
+      toast.success(t('vms.cloned', { name: cloned?.name || opts.name }));
+      await load();
+      return cloned;
+    } catch (e) {
+      toast.error(e.message);
+      return null;
+    } finally {
+      actionLoading = '';
+    }
   }
 
   function deleteSnapshot(sid) {
@@ -1540,7 +1568,12 @@
     if (!requireShutoff(t('vmDetail.requireShutoffCloning'))) return;
     actionLoading = 'clone';
     try {
-      const res = await api.cloneVM(vmId, { name: cName, pool: cPool, linked: cLinked });
+      const res = await api.cloneVM(vmId, {
+        name: cName,
+        pool: cPool,
+        linked: cLinked,
+        keep_mac: cKeepMAC,
+      });
       const cloned = await api.waitJob(res.job, {
         title: `Clonando VM: ${vm?.name || vmId} -> ${cName}`,
         kind: 'clone',
@@ -2109,6 +2142,7 @@
             {createSnapshot}
             {revertSnapshot}
             {deleteSnapshot}
+            {cloneFromSnapshot}
             bind:schedSnap
             bind:schedSnapMax
             {schedSaving}
@@ -3028,6 +3062,13 @@
         <p class="text-xs text-muted-foreground">
           {cLinked ? t('vmDetail.linkedCloneHelperOn') : t('vmDetail.linkedCloneHelperOff')}
         </p>
+      </div>
+      <div class="rounded-lg border border-border p-3 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-sm font-medium">{t('vmDetail.keepMAC')}</span>
+          <Switch bind:checked={cKeepMAC} ariaLabel={t('vmDetail.keepMAC')} />
+        </div>
+        <p class="text-xs text-muted-foreground">{t('vmDetail.keepMACHint')}</p>
       </div>
     </div>
     <Dialog.Footer class="gap-2">

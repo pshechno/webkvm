@@ -17,6 +17,7 @@
     breakdownByPool = {},
     hostPoolsDir = '/opt/webkvm/pools',
     showCreatePool = $bindable(false),
+    createPoolPreset = $bindable(null),
     onOpenPool = () => {},
     onRefresh = () => {},
     askConfirm = () => {},
@@ -31,10 +32,16 @@
     showRetagPool = true;
   }
 
-  function deletePool(name) {
+  // `pool` is the pool object so the confirm can distinguish external
+  // pools (owner-managed directories, fork) with a fallback for
+  // backends that do not send the `external` field yet.
+  function deletePool(name, pool) {
     askConfirm({
       title: t('storage.deletePoolTitle', { name }),
-      description: t('storage.deletePoolDesc'),
+      description:
+        pool?.external === true
+          ? `${t('storage.deletePoolDesc')} ${t('storage.deleteExternalKeepFiles')}`
+          : t('storage.deletePoolDesc'),
       confirmLabel: t('common.delete'),
       onConfirm: async () => {
         try {
@@ -122,6 +129,17 @@
               >
                 {purposeLabel(p)}
               </span>
+              {#if p.external === true}
+                <!-- Backend-managed flag (fork): the pool points at a
+                     directory owned by the operator; webkvm neither
+                     copies nor deletes its files. -->
+                <span
+                  class="text-[9px] font-mono px-2 py-0.5 rounded-full font-bold uppercase shrink-0 bg-muted text-muted-foreground border border-border"
+                  title={t('storage.externalPoolTip')}
+                >
+                  {t('storage.externalPool')}
+                </span>
+              {/if}
             </div>
 
             {#if p.capacity > 0 && !(isLXC && (p.type === 'dir' || p.type === 'incus-dir'))}
@@ -172,7 +190,7 @@
                 <button
                   onclick={(e) => {
                     e.stopPropagation();
-                    deletePool(p.name);
+                    deletePool(p.name, p);
                   }}
                   class="p-1 rounded text-muted-foreground hover:text-destructive hover:bg-destructive/10"
                   aria-label={t('storage.deletePoolAria')}
@@ -191,6 +209,7 @@
 
 <CreatePoolDialog
   bind:open={showCreatePool}
+  bind:preset={createPoolPreset}
   {hostPoolsDir}
   onCreated={(createdPool) => {
     onRefresh();

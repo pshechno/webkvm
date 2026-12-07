@@ -9,6 +9,7 @@
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
   import RemoteUnsupportedNotice from '$lib/components/RemoteUnsupportedNotice.svelte';
+  import * as Dialog from '$lib/components/ui/dialog';
 
   let {
     snapshots = [],
@@ -20,6 +21,10 @@
     createSnapshot,
     revertSnapshot,
     deleteSnapshot,
+    // cloneFromSnapshot(vmId-less): parent-provided async
+    // (snapshotId, {name, start, keep_mac}) => job result. Omitted on
+    // remote/unsupported targets — the clone button hides.
+    cloneFromSnapshot = null,
     schedSnap = $bindable(''),
     schedSnapMax = $bindable(3),
     schedSaving = false,
@@ -30,6 +35,39 @@
     node = null,
     nodeName = '',
   } = $props();
+
+  // --- Clone from snapshot (fork) --------------------------------------
+  let snapCloneOpen = $state(false);
+  let snapCloneSnapshot = $state(null);
+  let snapCloneName = $state('');
+  let snapCloneStart = $state(false);
+  let snapCloneKeepMAC = $state(false);
+  let snapCloneBusy = $state(false);
+
+  function openSnapClone(node) {
+    snapCloneSnapshot = node;
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    snapCloneName = `${node.name}-clone-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+    snapCloneStart = false;
+    snapCloneKeepMAC = false;
+    snapCloneOpen = true;
+  }
+
+  async function submitSnapClone() {
+    if (!snapCloneName.trim() || !cloneFromSnapshot) return;
+    snapCloneBusy = true;
+    try {
+      await cloneFromSnapshot(snapCloneSnapshot.id, {
+        name: snapCloneName.trim(),
+        start: snapCloneStart,
+        keep_mac: snapCloneKeepMAC,
+      });
+      snapCloneOpen = false;
+    } finally {
+      snapCloneBusy = false;
+    }
+  }
 
   function bytesToStr(b) {
     if (!b) return '0 B';
@@ -119,17 +157,32 @@
     </div>
     <div class="flex gap-1 shrink-0">
       {#if !node.current}
-        {@const revertBlocked = vmState !== 'shutoff' && !node.has_memory}
+        <!-- Revert works while the VM runs (fork backend): a memory
+             snapshot reverts live, a disk-only one lets libvirt stop
+             the VM itself (it stays off afterwards). -->
         <button
           onclick={() => revertSnapshot(node.id)}
-          disabled={revertBlocked}
-          class="inline-flex items-center gap-1 text-xs px-2 py-1 rounded-md border transition-colors {revertBlocked
-            ? 'text-muted-foreground/50 border-border/50 cursor-not-allowed'
-            : 'text-warning border-warning/30 hover:bg-warning/10 hover:border-warning/50'}"
-          title={revertBlocked ? t('vmDetail.revertNeedsShutoff') : t('vmDetail.revert')}
+          class="inline-flex items-center gap-1 text-xs px-2 py-1 rounded-md border transition-colors text-warning border-warning/30 hover:bg-warning/10 hover:border-warning/50"
+          title={t('vmDetail.revert')}
         >
           <Icon name="rotateCcw" size={12} />
           {t('vmDetail.revert')}
+        </button>
+      {/if}
+      {#if cloneFromSnapshot && !node.current}
+        <button
+          onclick={() => openSnapClone(node)}
+          disabled={vmState !== 'shutoff'}
+          class="inline-flex items-center gap-1 text-xs px-2 py-1 rounded-md border transition-colors {vmState !==
+          'shutoff'
+            ? 'text-muted-foreground/50 border-border/50 cursor-not-allowed'
+            : 'text-accent border-accent/30 hover:bg-accent/10 hover:border-accent/50'}"
+          title={vmState !== 'shutoff'
+            ? t('vms.cloneFromSnapshotRunningHint')
+            : t('vms.cloneFromSnapshot')}
+        >
+          <Icon name="copy" size={12} />
+          {t('vms.cloneFromSnapshot')}
         </button>
       {/if}
       <button
@@ -259,3 +312,46 @@
     {/if}
   </div>
 </BlockCard>
+
+{#if snapCloneOpen}
+  <Dialog.Root bind:open={snapCloneOpen}>
+    <Dialog.Content class="max-w-md">
+      <Dialog.Header>
+        <Dialog.Title>{t('vms.cloneFromSnapshot')}</Dialog.Title>
+        <Dialog.Description>
+          {t('vms.cloneFromSnapshotDesc', { snap: snapCloneSnapshot?.name || '' })}
+        </Dialog.Description>
+      </Dialog.Header>
+      <div class="space-y-3">
+        <div>
+          <label for="snap-clone-name" class="block text-sm font-medium mb-1.5"
+            >{t('vmDetail.newName')}</label
+          >
+          <Input id="snap-clone-name" bind:value={snapCloneName} type="text" />
+        </div>
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-sm font-medium">{t('vms.cloneFromSnapshotStart')}</span>
+          <Switch bind:checked={snapCloneStart} ariaLabel={t('vms.cloneFromSnapshotStart')} />
+        </div>
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm font-medium">{t('vms.cloneFromSnapshotKeepMAC')}</span>
+            <Switch
+              bind:checked={snapCloneKeepMAC}
+              ariaLabel={t('vms.cloneFromSnapshotKeepMAC')}
+            />
+          </div>
+          <p class="text-xs text-muted-foreground">{t('vms.cloneFromSnapshotKeepMACHint')}</p>
+        </div>
+      </div>
+      <Dialog.Footer class="gap-2">
+        <Button variant="outline" onclick={() => (snapCloneOpen = false)} disabled={snapCloneBusy}
+          >{t('common.cancel')}</Button
+        >
+        <Button onclick={submitSnapClone} disabled={snapCloneBusy || !snapCloneName.trim()}>
+          {#if snapCloneBusy}<Spinner size="xs" color="text-white" />{:else}{t('common.confirm')}{/if}
+        </Button>
+      </Dialog.Footer>
+    </Dialog.Content>
+  </Dialog.Root>
+{/if}

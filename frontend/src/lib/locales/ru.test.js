@@ -30,9 +30,19 @@ describe('ru locale sanity', () => {
   const enSet = new Set(leafKeys(en));
   const ruLeaves = leafKeys(ru);
 
-  it('ru file is injected as messages.ru and is non-empty', () => {
-    expect(messages.ru).toBe(ru);
+  it('ru is layered over en: fork keys translated, upstream keys inherited', () => {
+    // The fork dictionary is merged over upstream's en, so messages.ru
+    // is a new object that carries BOTH the fork's translations and
+    // upstream-only keys (in English until translated).
     expect(ruLeaves.length).toBeGreaterThan(50);
+    const ruSet = new Set(ruLeaves);
+    const injected = leafKeys(messages.ru);
+    expect(injected.length).toBeGreaterThan(ruSet.size);
+    // Fork keys keep their translation.
+    expect(messages.ru.vms.cloneFromSnapshot).toBe(ru.vms.cloneFromSnapshot);
+    // A key only upstream has is inherited from the en layer.
+    const enOnly = [...new Set(leafKeys(messages.en))].find((k) => !ruSet.has(k));
+    expect(enOnly).toBeTruthy();
   });
 
   it('ru covers most of the upstream en dictionary', () => {
