@@ -37,7 +37,7 @@ func TestUploadDisk_ConflictAndMaliciousImage(t *testing.T) {
 		t.Fatalf("first upload: %d", code)
 	}
 	// Re-upload of a ghost file (on disk, unknown to libvirt) replaces it
-	// instead of failing with a permanent "file exists" (upstream v0.1.11).
+	// instead of failing with a permanent "file exists".
 	if code := postUploadDisk(h, "webkvm-disks", "a.qcow2", realQcow2(t)); code != http.StatusCreated {
 		t.Fatalf("ghost re-upload: got %d, want 201", code)
 	}

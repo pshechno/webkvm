@@ -80,10 +80,10 @@ func TestCheckSourceNotAttachedElsewhereStillGuardsDataDisks(t *testing.T) {
 			"webkvm-disks/vm.qcow2": {{VMID: "vm-1", VMName: "one", Target: "vda"}},
 		},
 	}}
-	if err := h.checkSourceNotAttachedElsewhere("vm-2", disk); err == nil {
+	if err := h.checkSourceNotAttachedElsewhere("vm-2", disk, false); err == nil {
 		t.Error("data disk attached to another VM was not refused")
 	}
-	if err := h.checkSourceNotAttachedElsewhere("vm-1", disk); err != nil {
+	if err := h.checkSourceNotAttachedElsewhere("vm-1", disk, false); err != nil {
 		t.Errorf("idempotent re-attach to the same VM was refused: %v", err)
 	}
 }

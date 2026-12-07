@@ -1,57 +1,62 @@
 <script>
-  // 9p shared folders section extracted from routes/VmDetail.svelte —
-  // markup, texts and behaviour unchanged (admin only — VM must be
-  // shut off for KVM VMs).
+  import { api } from '$lib/stores/auth.svelte.js';
+  import { t } from '$lib/i18n.svelte.js';
+  import { toast } from '$lib/components/ui/toast';
   import BlockCard from '$lib/components/BlockCard.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
-  import { t } from '$lib/i18n.svelte.js';
-  import { api } from '$lib/stores/auth.svelte.js';
-  import { toast } from '$lib/components/ui/toast';
 
-  let { vmId, vm, isContainerVm, actionLoading = $bindable(''), onLoad } = $props();
+  let { vm = {}, vmId = '', isContainerVm = false, load } = $props();
 
+  let actionLoading = $state('');
   let newSharedFolderPath = $state('');
   let newSharedFolderTag = $state('');
   let newSharedFolderReadOnly = $state(false);
 
+  function sharedFolder9pMountCommand(tag) {
+    return `mount -t 9p -o trans=virtio,version=9p2000.L ${tag} /mnt/${tag}`;
+  }
+
   async function attachSharedFolder() {
     actionLoading = 'sharedfolder';
     try {
-      await api.attachSharedFolder(vmId, newSharedFolderPath, newSharedFolderTag, newSharedFolderReadOnly);
+      await api.attachSharedFolder(
+        vmId,
+        newSharedFolderPath,
+        newSharedFolderTag,
+        newSharedFolderReadOnly
+      );
       toast.success(t('vmDetail.sharedFolderAttached'));
       newSharedFolderPath = '';
       newSharedFolderTag = '';
       newSharedFolderReadOnly = false;
-      await onLoad();
+      await load?.();
     } catch (e) {
       toast.error(e.message);
     } finally {
       actionLoading = '';
     }
   }
+
   async function detachSharedFolder(tag) {
     actionLoading = 'sharedfolder';
     try {
       await api.detachSharedFolder(vmId, tag);
       toast.success(t('vmDetail.sharedFolderDetached'));
-      await onLoad();
+      await load?.();
     } catch (e) {
       toast.error(e.message);
     } finally {
       actionLoading = '';
     }
-  }
-  function sharedFolder9pMountCommand(tag) {
-    return `mount -t 9p -o trans=virtio,version=9p2000.L ${tag} /mnt/${tag}`;
   }
 </script>
 
 <BlockCard bid="sharedfolders" title={t('vmDetail.sharedFolders')}>
   <div class="space-y-3">
     <p class="text-xs text-muted-foreground">{t('vmDetail.sharedFoldersHint')}</p>
-    {#if !vm.shared_folders || vm.shared_folders.length === 0}
+    {#if !vm?.shared_folders || vm.shared_folders.length === 0}
       <EmptyState compact icon="folderOpen" title={t('vmDetail.sharedFoldersNoneAttached')} />
     {:else}
       <div class="space-y-2">
@@ -78,7 +83,9 @@
             </div>
             <div class="text-[10px] font-mono text-muted-foreground truncate">
               {isContainerVm
-                ? `Montado en: ${f.tag.startsWith('/') ? f.tag : '/mnt/' + f.tag}`
+                ? t('storage.mountedAt', {
+                    path: f.tag.startsWith('/') ? f.tag : '/mnt/' + f.tag,
+                  })
                 : sharedFolder9pMountCommand(f.tag)}
             </div>
           </div>
@@ -89,8 +96,16 @@
       <div class="text-xs font-medium text-muted-foreground">
         {t('vmDetail.sharedFolderAdd')}
       </div>
-      <Input bind:value={newSharedFolderPath} placeholder={t('vmDetail.sharedFolderHostPath')} class="!text-xs" />
-      <Input bind:value={newSharedFolderTag} placeholder={t('vmDetail.sharedFolderTag')} class="!text-xs" />
+      <Input
+        bind:value={newSharedFolderPath}
+        placeholder={t('vmDetail.sharedFolderHostPath')}
+        class="!text-xs"
+      />
+      <Input
+        bind:value={newSharedFolderTag}
+        placeholder={t('vmDetail.sharedFolderTag')}
+        class="!text-xs"
+      />
       <label class="flex items-center gap-1.5 text-xs">
         <input type="checkbox" bind:checked={newSharedFolderReadOnly} />
         {t('vmDetail.sharedFolderReadOnly')}
@@ -100,10 +115,10 @@
         variant="outline"
         onclick={attachSharedFolder}
         disabled={actionLoading === 'sharedfolder' ||
-          (!isContainerVm && vm.state !== 'shutoff') ||
+          (!isContainerVm && vm?.state !== 'shutoff') ||
           !newSharedFolderPath ||
           !newSharedFolderTag}
-        title={!isContainerVm && vm.state !== 'shutoff'
+        title={!isContainerVm && vm?.state !== 'shutoff'
           ? t('vmDetail.sharedFolderRequiresShutoff')
           : ''}>{t('vmDetail.sharedFolderAttach')}</Button
       >

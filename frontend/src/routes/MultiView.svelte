@@ -14,6 +14,7 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import { events } from '$lib/stores/events.svelte.js';
   import { browser } from '$lib/utils/browser.js';
+  import { safeStorage } from '$lib/utils/storage.js';
 
   let vms = $state([]);
   let loading = $state(true);
@@ -43,11 +44,7 @@
 
   function persistTileHeight() {
     if (!browser) return;
-    try {
-      localStorage.setItem('webkvm.multiview.height.v3', tileHeight.toString());
-    } catch {
-      /* ignore */
-    }
+    safeStorage.setItem('webkvm.multiview.height.v3', tileHeight.toString());
   }
 
   // The handle was focusable (tabindex=0) but only reacted to the mouse,
@@ -100,11 +97,7 @@
       window.removeEventListener('touchmove', onMove);
       window.removeEventListener('touchend', onEnd);
       if (browser) {
-        try {
-          localStorage.setItem('webkvm.multiview.height.v3', tileHeight.toString());
-        } catch {
-          /* ignore */
-        }
+        safeStorage.setItem('webkvm.multiview.height.v3', tileHeight.toString());
       }
     };
 
@@ -117,21 +110,13 @@
   function setColumns(c) {
     columns = c;
     if (browser) {
-      try {
-        localStorage.setItem('webkvm.multiview.cols.v3', c.toString());
-      } catch {
-        /* ignore */
-      }
+      safeStorage.setItem('webkvm.multiview.cols.v3', c.toString());
     }
   }
 
   function saveTileHeight() {
     if (browser) {
-      try {
-        localStorage.setItem('webkvm.multiview.height.v3', tileHeight.toString());
-      } catch {
-        /* ignore */
-      }
+      safeStorage.setItem('webkvm.multiview.height.v3', tileHeight.toString());
     }
   }
 
@@ -185,22 +170,14 @@
   function setDensity(d) {
     density = d;
     if (browser) {
-      try {
-        localStorage.setItem('webkvm.multiview.density.v1', d);
-      } catch {
-        /* ignore */
-      }
+      safeStorage.setItem('webkvm.multiview.density.v1', d);
     }
   }
 
   function toggleHeaderCompact() {
     headerCompact = !headerCompact;
     if (browser) {
-      try {
-        localStorage.setItem('webkvm.multiview.compact.v1', headerCompact.toString());
-      } catch {
-        /* ignore */
-      }
+      safeStorage.setItem('webkvm.multiview.compact.v1', headerCompact.toString());
     }
   }
 
@@ -226,16 +203,22 @@
     for (const id of selectedVmIds) {
       const vm = vms.find((v) => v.id === id);
       if (vm && vm.state === 'running' && !tickets[id] && !loadingTickets[id]) {
-        fetchTicketFor(id);
+        fetchTicketFor(
+          id,
+          (vms.find((v) => v.id === id) || {}).node,
+          (vms.find((v) => v.id === id) || {}).hypervisor
+        );
       }
     }
   }
 
-  async function fetchTicketFor(vmId) {
+  async function fetchTicketFor(vmId, node = '', hv = '') {
     if (loadingTickets[vmId]) return;
     loadingTickets[vmId] = true;
     try {
-      const res = await (api.getVNCTicket ? api.getVNCTicket(vmId) : api.createVNCTicket(vmId));
+      const res = await (api.getVNCTicket
+        ? api.getVNCTicket(vmId, node, hv)
+        : api.createVNCTicket(vmId, node, hv));
       if (res && res.vnc_ticket) {
         tickets = { ...tickets, [vmId]: res.vnc_ticket };
       }
@@ -404,14 +387,14 @@
     try {
       if (vm.state === 'running') {
         toast.info(t('vms.stopping', { name: vm.name }));
-        await api.shutdownVM(vm.id);
+        await api.shutdownVM(vm.id, vm.node);
         const next = { ...tickets };
         delete next[vm.id];
         tickets = next;
       } else {
         toast.info(t('vms.starting', { name: vm.name }));
-        await api.startVM(vm.id);
-        later(() => fetchTicketFor(vm.id), 2500);
+        await api.startVM(vm.id, vm.node);
+        later(() => fetchTicketFor(vm.id, vm.node, vm.hypervisor), 2500);
       }
       await loadVMs();
     } catch (e) {
@@ -497,7 +480,8 @@
     if (el) {
       el.src = el.src;
     } else {
-      fetchTicketFor(vmId);
+      const vm = vms.find((v) => v.id === vmId);
+      fetchTicketFor(vmId, vm?.node, vm?.hypervisor);
     }
     toast.info(t('multiview.reconnectingStation'));
   }
@@ -549,7 +533,7 @@
     }
     toast.info(t('multiview.startingBatch', { count: stopped.length }));
     for (const vm of stopped) {
-      api.startVM(vm.id).catch(() => {});
+      api.startVM(vm.id, vm.node).catch(() => {});
     }
     later(loadVMs, 3000);
   }
@@ -613,16 +597,12 @@
     });
 
     if (browser) {
-      try {
-        density = localStorage.getItem('webkvm.multiview.density.v1') || 'compact';
-        headerCompact = localStorage.getItem('webkvm.multiview.compact.v1') === 'true';
-        const savedCols = parseInt(localStorage.getItem('webkvm.multiview.cols.v3') || '2', 10);
-        columns = savedCols >= 1 && savedCols <= 6 ? savedCols : 2;
-        const savedH = parseInt(localStorage.getItem('webkvm.multiview.height.v3') || '480', 10);
-        tileHeight = savedH >= 260 && savedH <= 1000 ? savedH : 480;
-      } catch {
-        /* ignore */
-      }
+      density = safeStorage.getItem('webkvm.multiview.density.v1') || 'compact';
+      headerCompact = safeStorage.getItem('webkvm.multiview.compact.v1') === 'true';
+      const savedCols = parseInt(safeStorage.getItem('webkvm.multiview.cols.v3') || '2', 10);
+      columns = savedCols >= 1 && savedCols <= 6 ? savedCols : 2;
+      const savedH = parseInt(safeStorage.getItem('webkvm.multiview.height.v3') || '480', 10);
+      tileHeight = savedH >= 260 && savedH <= 1000 ? savedH : 480;
     }
 
     return () => {
@@ -1141,7 +1121,7 @@
           <div class="flex items-center flex-wrap gap-3">
             <!-- Columns -->
             <div class="inline-flex items-center gap-1">
-              <span class="text-muted-foreground hidden sm:inline">Columnas:</span>
+              <span class="text-muted-foreground hidden sm:inline">{t('multiview.columns')}:</span>
               <div class="inline-flex rounded-xl bg-background border border-border p-1 text-xs">
                 <button
                   onclick={() => setColumns(1)}
@@ -1153,7 +1133,8 @@
                   onclick={() => setColumns(2)}
                   class="px-2.5 py-0.5 rounded-lg {columns === 2
                     ? 'bg-accent text-accent-foreground font-bold'
-                    : 'text-muted-foreground hover:text-foreground'}">2 (Defecto)</button
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  >{t('multiview.twoDefault')}</button
                 >
                 <button
                   onclick={() => setColumns(3)}

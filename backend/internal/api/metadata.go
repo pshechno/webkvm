@@ -48,10 +48,8 @@ func (h *Handler) UpdateVMMeta(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Changing cloud-init user to privileged accounts (root, admin, system)
-	// is forbidden for non-admins (upstream v0.1.10): ci_user drives the
-	// guest password/SSH bootstrap, so setting it to a system account would
-	// let a non-admin take over the guest.
+	// Changing cloud-init user to privileged accounts (root, admin, system) is forbidden for non-admins
+	// to prevent guest account takeover via password reset.
 	if upd.CiUser != nil {
 		ciUser := strings.ToLower(strings.TrimSpace(*upd.CiUser))
 		if _, role, _ := audit.FromRequest(r); role != models.RoleAdmin {
@@ -142,7 +140,9 @@ func validCoverVMID(id string) bool {
 // can't be read, nothing is deleted: an orphaned file is harmless, a
 // broken cover on another VM is not.
 func (h *Handler) pruneVMCoverFiles(vmID, keepCoverURL string) {
-	if h.cfg == nil || !validCoverVMID(vmID) {
+	// Covers live in THIS host's data dir; a remote VM's id must never
+	// delete a local file.
+	if h.cfg == nil || h.isRemote() || !validCoverVMID(vmID) {
 		return
 	}
 	coversDir := filepath.Clean(h.cfg.CoversDir())
@@ -194,6 +194,19 @@ func (h *Handler) pruneVMCoverFiles(vmID, keepCoverURL string) {
 			h.logError("vm_cover_cleanup_failed", err, fp)
 		}
 	}
+}
+
+// sanitizeCoverScope makes a node ID safe inside a cover filename.
+func sanitizeCoverScope(nodeID string) string {
+	out := make([]rune, 0, len(nodeID))
+	for _, c := range nodeID {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' {
+			out = append(out, c)
+		} else {
+			out = append(out, '_')
+		}
+	}
+	return string(out)
 }
 
 // UploadCover stores an image file as the VM's cover. The path is
@@ -253,12 +266,22 @@ func (h *Handler) UploadCover(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Filename is just the VM id + ext so it's easy to reason about.
+	// Remote dispatches scope it with the node ID: the clone shares this
+	// covers dir with the local node, and both can host a VM with the
+	// same name — a bare filename would let one overwrite the other's
+	// file. Legacy local files keep the bare name.
 	cleanID := filepath.Base(id)
 	if cleanID == "" || cleanID == "." || cleanID == ".." || strings.Contains(cleanID, "/") || strings.Contains(cleanID, "\\") || strings.Contains(cleanID, "..") {
 		jsonErr(w, http.StatusBadRequest, "invalid VM id")
 		return
 	}
-	dst := filepath.Join(coversDir, cleanID+ext)
+	var nameID string
+	if h.isRemote() {
+		nameID = sanitizeCoverScope(h.remote.node.ID) + "__" + cleanID
+	} else {
+		nameID = cleanID
+	}
+	dst := filepath.Join(coversDir, nameID+ext)
 	if rel, rerr := filepath.Rel(coversDir, dst); rerr != nil || strings.HasPrefix(rel, "..") || rel == ".." {
 		jsonErr(w, http.StatusBadRequest, "invalid cover path")
 		return
@@ -285,7 +308,7 @@ func (h *Handler) UploadCover(w http.ResponseWriter, r *http.Request) {
 	// with a same-format image reused the exact same URL the browser
 	// had already cached — showing the deleted/old image after a
 	// re-upload even though the new file was saved correctly.
-	url := fmt.Sprintf("/api/covers/%s%s?v=%d", cleanID, ext, time.Now().UnixNano())
+	url := fmt.Sprintf("/api/covers/%s%s?v=%d", nameID, ext, time.Now().UnixNano())
 	if _, err := h.compute.UpdateVMMeta(id, models.VMMetaUpdate{Cover: &url}); err != nil {
 		os.Remove(dst) // lgtm[go/path-injection]
 		jsonErr(w, http.StatusInternalServerError, "save cover meta: "+err.Error())
@@ -308,6 +331,10 @@ func (h *Handler) DeleteCover(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	empty := ""
 	if _, err := h.compute.UpdateVMMeta(id, models.VMMetaUpdate{Cover: &empty}); err != nil {
+		if isNotFoundError(err) {
+			jsonErr(w, http.StatusNotFound, err.Error())
+			return
+		}
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -341,10 +368,9 @@ func (h *Handler) ServeCover(w http.ResponseWriter, r *http.Request) {
 // UpdateNetIface changes MAC / network / VLAN / NIC model of an existing interface.
 func (h *Handler) UpdateNetIface(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	// Browsers percent-encode ':' in the path segment; decode before lookup.
 	mac, err := url.PathUnescape(chi.URLParam(r, "mac"))
 	if err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid mac in path")
+		jsonErr(w, http.StatusBadRequest, "invalid mac encoding")
 		return
 	}
 	var req models.UpdateNetIfaceRequest
@@ -421,7 +447,7 @@ func normalizeMAC(s string) (string, error) {
 // VMs, so the admin UI can offer them for policy assignment (AllowedTags,
 // backup-by-tag). Admin/operator scoped.
 func (h *Handler) ListAllTags(w http.ResponseWriter, r *http.Request) {
-	if h.lv == nil {
+	if h.compute == nil {
 		jsonResp(w, http.StatusOK, map[string]any{"tags": []string{}})
 		return
 	}

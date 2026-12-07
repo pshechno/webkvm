@@ -26,8 +26,8 @@ func isLinuxBridge(name string) bool {
 // virtualBridgePrefixes are the prefixes of bridges WebKVM treats as
 // virtual/NAT plumbing rather than PHYSICAL shared bridges: libvirt NAT
 // bridges (virbr0), container-daemon bridges (lxdbr0/lxcbr0) and Docker
-// bridges (docker0/br-*). A physical bridge (vmbr0/br0) is required so
-// KVM and Incus share the host's real LAN (Proxmox-style).
+// bridges (docker0/br-*). The automatic/default choice requires a physical
+// bridge; an explicitly selected bridge may be a NAT one.
 var virtualBridgePrefixes = []string{"virbr", "lxdbr", "lxcbr", "incusbr", "docker", "br-"}
 
 // errNoPhysicalBridge is the fatal error when the host has no physical
@@ -142,16 +142,9 @@ func listLinuxBridges() []string {
 	out := []string{}
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, "virbr") {
-			continue
-		}
 		// docker* — Docker's default bridge (docker0) and
 		// user-defined Docker bridges (br-<name>).
 		if strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") {
-			continue
-		}
-		// lxdbr* / lxcbr* / incusbr* — LXD/Incus bridges.
-		if strings.HasPrefix(name, "lxdbr") || strings.HasPrefix(name, "lxcbr") || strings.HasPrefix(name, "incusbr") {
 			continue
 		}
 		if _, err := os.Stat("/sys/class/net/" + name + "/bridge"); err == nil {

@@ -219,8 +219,7 @@ func ImportFromProxmox(srcPath, destPath, newName, poolName string) error {
 		clean := filepath.ToSlash(hdr.Name)
 		clean = strings.TrimPrefix(clean, "./")
 
-		// Security (upstream v0.1.9): prevent path traversal attacks escaping
-		// rootfs or overwriting backup metadata.
+		// Security: prevent path traversal attacks escaping rootfs or overwriting backup metadata.
 		cleanedPath := filepath.Clean(clean)
 		if strings.HasPrefix(cleanedPath, "../") || cleanedPath == ".." || filepath.IsAbs(cleanedPath) {
 			return fmt.Errorf("vzdump: path traversal detected in archive entry %q", hdr.Name)

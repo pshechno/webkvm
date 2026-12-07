@@ -3,6 +3,7 @@ package api
 import (
 	"compress/bzip2"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"webkvm/internal/compute"
 	"webkvm/internal/config"
 	"webkvm/internal/models"
+	"webkvm/internal/sysutil"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -232,8 +234,8 @@ func (h *Handler) DeleteAppliance(w http.ResponseWriter, r *http.Request) {
 // DeployAppliance downloads a catalog image and creates a ready VM.
 // The request body is optional: {name, network, cloud_init}.
 func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
-	if h.lv == nil {
-		jsonErr(w, http.StatusServiceUnavailable, "libvirt not initialized")
+	if h.compute == nil {
+		jsonErr(w, http.StatusServiceUnavailable, "compute backend not initialized")
 		return
 	}
 	id := chi.URLParam(r, "id")
@@ -255,6 +257,7 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name      string                   `json:"name"`
 		Type      string                   `json:"type"` // "container" (LXC helper app) or "vm" (KVM)
+		Node      string                   `json:"node,omitempty"`
 		Network   string                   `json:"network"`
 		Pool      string                   `json:"pool"`
 		VCPUs     int                      `json:"vcpus,omitempty"`
@@ -279,6 +282,14 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	if h.rejectDrainingPlacement(w, "") {
+		return
+	}
+	if req.Node != "" && req.Node != "local" && !h.isLocalTarget(req.Node) {
+		jsonErrCode(w, http.StatusNotImplemented, "appliance_remote_unsupported",
+			"app deployments run through this WebKVM host; remote node placement is not supported")
 		return
 	}
 	if req.VCPUs > 0 {
@@ -308,7 +319,16 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 	if targetType == "" {
 		targetType = app.DefaultType
 		if targetType == "" {
-			targetType = "container"
+			// No declared default: helper apps run best as LXC, but a
+			// plain disk image (cloud/NAS/router catalog entries) is a
+			// full OS that only makes sense as a KVM VM — defaulting it
+			// to "container" would deploy a generic Ubuntu container
+			// under the appliance's name.
+			if app.IsHelperScript || app.BaseImage != "" {
+				targetType = "container"
+			} else {
+				targetType = "vm"
+			}
 		}
 	}
 	supportsContainers := false
@@ -316,6 +336,22 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 		supportsContainers = comb.Secondary() != nil
 	}
 	deployingContainer := targetType == "container" && supportsContainers
+
+	// A container deploy was silently downgraded to a VM when Incus is
+	// not installed; the operator asked for one thing and received
+	// another. Fail loudly instead.
+	if targetType == "container" && !deployingContainer {
+		jsonErr(w, http.StatusServiceUnavailable, "containers require Incus, which is not available on this host; deploy as a KVM VM or install Incus")
+		return
+	}
+	// Disk-image appliances (cloud/NAS/router entries) have no container
+	// base image: without this guard the deploy below would fall back to
+	// images:ubuntu/26.04 and create an unrelated Ubuntu container under
+	// the appliance's name (e.g. a "truenas-scale" LXC).
+	if deployingContainer && app.BaseImage == "" && !app.IsHelperScript {
+		jsonErr(w, http.StatusBadRequest, fmt.Sprintf("%q is a full disk image and can only be deployed as a KVM VM", app.ID))
+		return
+	}
 
 	// V13-DATA-02: the deploy may target any eligible storage pool (the
 	// frontend offers a selector); see deployPoolName for the defaults.
@@ -470,15 +506,7 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 		if baseImg == "" {
 			baseImg = "images:ubuntu/26.04"
 		}
-		// Nesting and autostart stay on by default — several community
-		// installers run containerised workloads, and an appliance the
-		// operator deployed is expected back after a reboot — but an
-		// explicit choice from the caller now wins over that default.
 		scope := h.mediaScope(r)
-		nesting := scope.Admin || scope.CanNesting // audit #4: off for users without the nesting permission
-		if req.Nesting != nil {
-			nesting = *req.Nesting
-		}
 		autostart := true
 		if req.Autostart != nil {
 			autostart = *req.Autostart
@@ -491,8 +519,11 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 		if ciReq == nil {
 			ciReq = &models.CloudInitRequest{
 				User:     "ubuntu",
+				Password: cloudinit.GeneratePassword(12),
 				Hostname: vmName,
 			}
+		} else if ciReq.User != "" && ciReq.Password == "" && ciReq.SSHKey == "" {
+			ciReq.Password = cloudinit.GeneratePassword(12)
 		}
 		ciReq.ProvisionScript = provisionScript
 
@@ -509,7 +540,7 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 			VCPUs:       app.VCPUs,
 			RAMMB:       app.RAMMB,
 			DiskGB:      app.DiskGB,
-			Nesting:     &nesting,
+			Nesting:     req.Nesting,
 			Privileged:  &privileged,
 			Autostart:   &autostart,
 			Profiles:    req.Profiles,
@@ -547,11 +578,25 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 			}))
 		}
 
+		started := false
+		if err := h.compute.StartDomain(vm.ID); err == nil {
+			started = true
+		} else {
+			slog.Warn("container_appliance_start_failed", "id", vm.ID, "err", err.Error())
+		}
+
 		resp := map[string]any{
-			"id":     vm.ID,
-			"name":   vm.Name,
-			"type":   "container",
-			"status": "created",
+			"id":      vm.ID,
+			"name":    vm.Name,
+			"type":    "container",
+			"status":  "created",
+			"started": started,
+		}
+		if started {
+			resp["status"] = "started"
+		}
+		if vm.CreateWarning != "" {
+			resp["warning"] = vm.CreateWarning
 		}
 		if meta != nil {
 			resp["app_info"] = meta
@@ -573,6 +618,14 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 			SnippetID:      req.CloudInit.SnippetID,
 		}).Validate(); err != nil {
 			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// No silent drops: the job path would discard req.CloudInit for an
+		// appliance without cloud-init, and an operator who typed
+		// credentials for e.g. OPNsense must not boot a box with its
+		// vendor default login believing they set a password.
+		if !app.CloudInitSupported {
+			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("%q does not support cloud-init; the credentials would be ignored — check the appliance notes for its default login", app.ID))
 			return
 		}
 	}
@@ -841,6 +894,15 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 		updateJob(jobID, 0, "error", err.Error())
 		return
 	}
+	// The catalog SizeBytes is the COMPRESSED download size: validate the
+	// archive here, while it is still on disk (it is removed after
+	// decompression). A 3x-of-compressed check against the decompressed
+	// image is why OPNsense/IPFire/FreeBSD/OpenWrt deploys never finished
+	// — bz2/xz/gz routinely compress 3-6x.
+	if rawFi, rerr := os.Stat(rawPath); rerr == nil && effective.SizeBytes > 0 && rawFi.Size() > effective.SizeBytes*2 {
+		updateJob(jobID, 99, "error", fmt.Sprintf("downloaded archive size (%d) far exceeds expected compressed (%d)", rawFi.Size(), effective.SizeBytes))
+		return
+	}
 
 	// 2) Decompress. Supported: gz, xz, bz2.
 	switch effective.Compression {
@@ -883,10 +945,6 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 		updateJob(jobID, 99, "error", "downloaded file is not a valid qcow2 image")
 		return
 	}
-	if effective.SizeBytes > 0 && fi.Size() > effective.SizeBytes*3 {
-		updateJob(jobID, 99, "error", fmt.Sprintf("downloaded size (%d) far exceeds expected (%d)", fi.Size(), effective.SizeBytes))
-		return
-	}
 
 	// 4) Place the image in the disk pool as a volume.
 	ext := ".qcow2"
@@ -908,7 +966,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	poolIno := fileInode(poolDest)
 	assertStillOurs := func(stage string) bool {
 		if poolIno == 0 {
-			return true // no se pudo marcar; conservar comportamiento clásico
+			return true // could not mark it; keep the legacy behaviour
 		}
 		if cur := fileInode(poolDest); cur == poolIno {
 			return true
@@ -955,7 +1013,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	// into the new space automatically.
 	if effective.DiskGB > 0 {
 		target := effective.DiskGB * 1024 * 1024 * 1024
-		if info, err := exec.Command("qemu-img", "info", "--output=json", poolDest).Output(); err == nil {
+		if info, err := sysutil.DefaultRunner.Run(context.Background(), "qemu-img", "info", "--output=json", poolDest); err == nil {
 			var qi struct {
 				VirtualSize int64 `json:"virtual-size"`
 			}
@@ -965,7 +1023,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 					args = append(args, "-f", "qcow2")
 				}
 				args = append(args, poolDest, fmt.Sprintf("%dG", effective.DiskGB))
-				if out, err := exec.Command("qemu-img", args...).CombinedOutput(); err != nil {
+				if out, err := sysutil.DefaultRunner.Run(context.Background(), "qemu-img", args...); err != nil {
 					updateJob(jobID, 99, "error", fmt.Sprintf("resize disk to %dG: %v: %s", effective.DiskGB, err, strings.TrimSpace(string(out))))
 					removePoolImage("qemu-img resize failed")
 					return
@@ -995,7 +1053,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	if owner != "" {
 		if rerr := h.recheckDiskQuota(owner, poolName, poolFileName); rerr != nil {
 			removePoolImage("quota re-check failed after disk materialization")
-			updateJob(jobID, 99, "error", "Cuota excedida tras la materialización del disco. Recursos limpiados por seguridad.")
+			updateJobErrorAtProgress(jobID, "quota_exceeded_after_materialization", "Quota exceeded after disk materialization. Resources cleaned up for safety.", 99)
 			if h.audit != nil {
 				h.audit.Log(audit.Entry{Time: time.Now().UTC().Format(time.RFC3339), User: owner,
 					Action: "appliance.deploy_quota_rollback", Resource: poolFileName,

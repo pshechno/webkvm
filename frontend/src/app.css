@@ -103,14 +103,18 @@
     --tertiary-foreground: #a1a1aa;
 
     /* Accent (indigo) — buttons, links, focus rings ONLY */
-    --accent: #6366f1;
+    --accent: #5b5ef0;
     --accent-foreground: #ffffff;
     --accent-hover: #818cf8;
+    /* Accent as TEXT/outline-on-dark: the button fill #5b5ef0 is only 3.5:1
+       on the dark surfaces, so text uses the lighter hover shade (>= 5.4:1
+       on every surface and tint); light theme uses the accent itself. */
+    --accent-text: var(--accent-hover);
     --accent-subtle: rgba(99, 102, 241, 0.1);
     --accent-subtle-hover: rgba(99, 102, 241, 0.15);
 
     /* Primary — alias of accent, consumed by shadcn Button default variant */
-    --primary: #6366f1;
+    --primary: #5b5ef0;
     --primary-foreground: #ffffff;
 
     /* Borders */
@@ -126,16 +130,16 @@
     --status-crashed: #ef4444;
 
     --success: #22c55e;
-    --success-foreground: #ffffff;
+    --success-foreground: #0a0a0c;
     --success-subtle: rgba(34, 197, 94, 0.1);
     --warning: #f59e0b;
-    --warning-foreground: #ffffff;
+    --warning-foreground: #0a0a0c;
     --warning-subtle: rgba(245, 158, 11, 0.1);
-    --info: #3b82f6;
-    --info-foreground: #ffffff;
+    --info: #60a5fa;
+    --info-foreground: #0a0a0c;
     --info-subtle: rgba(59, 130, 246, 0.1);
-    --destructive: #ef4444;
-    --destructive-foreground: #ffffff;
+    --destructive: #f87171;
+    --destructive-foreground: #0a0a0c;
     --destructive-subtle: rgba(239, 68, 68, 0.1);
 
     /* Radius */
@@ -144,7 +148,7 @@
     /* Text */
     --text-primary: #f4f4f5;
     --text-secondary: #a1a1aa;
-    --text-muted: #52525b;
+    --text-muted: #8b8b94;
   }
 
   /* OLED Black Theme (True Pitch Black) */
@@ -187,17 +191,32 @@
     --surface-hover: #f1f5f9;
     --surface-active: #e2e8f0;
     --muted: #f1f5f9;
-    --muted-foreground: #64748b;
+    --muted-foreground: #475569;
     --secondary: #f1f5f9;
     --secondary-foreground: #0f172a;
     --tertiary: #e2e8f0;
-    --tertiary-foreground: #64748b;
+    --tertiary-foreground: #475569;
     --border: #e2e8f0;
     --border-hover: #cbd5e1;
     --input: #e2e8f0;
     --text-primary: #0f172a;
     --text-secondary: #64748b;
-    --text-muted: #94a3b8;
+    --text-muted: #64748b;
+
+    /* Status/primary tokens darkened for WCAG AA (>= 4.5:1) text on the
+       light surfaces and on their own 10-15% tinted backgrounds. */
+    --accent: #4f46e5;
+    --accent-text: var(--accent);
+    --primary: #4f46e5;
+    --ring: #4f46e5;
+    --success: #166534;
+    --success-foreground: #ffffff;
+    --warning: #92400e;
+    --warning-foreground: #ffffff;
+    --info: #1d4ed8;
+    --info-foreground: #ffffff;
+    --destructive: #b91c1c;
+    --destructive-foreground: #ffffff;
   }
 
   /* Accent Color Variants */
@@ -251,13 +270,40 @@
     --ring: #f43f5e;
   }
 
+  /* Light theme accent variants: darker shades so white button text keeps
+     >= 4.5:1. */
+  :root:not(.dark)[data-accent='emerald'] {
+    --accent: #047857;
+    --primary: #047857;
+    --ring: #047857;
+  }
+  :root:not(.dark)[data-accent='blue'] {
+    --accent: #2563eb;
+    --primary: #2563eb;
+    --ring: #2563eb;
+  }
+  :root:not(.dark)[data-accent='violet'] {
+    --accent: #6d28d9;
+    --primary: #6d28d9;
+    --ring: #6d28d9;
+  }
+  :root:not(.dark)[data-accent='amber'] {
+    --accent: #b45309;
+    --primary: #b45309;
+    --ring: #b45309;
+  }
+  :root:not(.dark)[data-accent='rose'] {
+    --accent: #be123c;
+    --primary: #be123c;
+    --ring: #be123c;
+  }
+
   body {
     margin: 0;
-    /* Soft indigo glow near the top for depth; stays subtle against the
-       flat dark surfaces. Uses the accent-subtle token so it can't be
-       mistaken for a button. */
+    /* Soft subtle depth near the top; stays clean against flat dark surfaces.
+       Uses the accent-subtle token so it never competes with primary actions. */
     background:
-      radial-gradient(60rem 36rem at 50% -10%, var(--accent-subtle) 0%, transparent 55%),
+      radial-gradient(50rem 30rem at 50% -5%, var(--accent-subtle) 0%, transparent 60%),
       var(--background);
     color: var(--foreground);
     font-family:
@@ -268,6 +314,28 @@
       sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* Interaction affordance: real buttons and interactive elements always show pointer */
+  button:not(:disabled),
+  [role='button']:not([aria-disabled='true']),
+  summary,
+  select,
+  a[href] {
+    cursor: pointer;
+  }
+  button:disabled,
+  [role='button'][aria-disabled='true'],
+  select:disabled {
+    cursor: not-allowed;
+  }
+
+  /* Micro-interaction feedback (Emil Kowalski design-eng):
+     Subtle scale-on-press feedback confirming the interface registered the click */
+  button:not(:disabled):active:not([aria-haspopup='true']),
+  [role='button']:not([aria-disabled='true']):active {
+    transform: scale(0.98);
+    transition: transform 75ms ease-out;
   }
 
   * {
@@ -297,6 +365,21 @@
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--border) var(--background);
+  }
+}
+
+/* Accent used as text colour (350+ places): see --accent-text above. Declared
+   after Tailwind's own utilities in the same layer, so it replaces the
+   generated `text-accent`/`text-primary` colour (variants such as
+   hover:text-accent-hover keep their higher specificity); backgrounds and
+   borders keep using --accent. */
+@layer utilities {
+  .text-accent,
+  .hover\:text-accent:hover,
+  .group:hover .group-hover\:text-accent,
+  .text-primary,
+  .hover\:text-primary:hover {
+    color: var(--accent-text);
   }
 }
 
@@ -335,44 +418,46 @@
    yet. Every <input> in the app uses the real shadcn Input component
    (lib/components/ui/input) — this class only backs the two element
    types that don't have one. */
-:where(.input) {
-  width: 100%;
-  min-width: 0;
-  padding: 0.5rem 0.75rem;
-  background: var(--background);
-  border: 1px solid var(--input);
-  border-radius: var(--radius);
-  color: var(--text-primary);
-  font-size: 0.875rem;
-  transition:
-    border-color 0.15s ease,
-    box-shadow 0.15s ease;
-  outline: none;
-  box-sizing: border-box;
-}
-.input:focus {
-  border-color: var(--ring);
-  box-shadow: 0 0 0 3px var(--accent-subtle);
-}
-.input::placeholder {
-  color: var(--text-muted);
-}
+@layer components {
+  :where(.input) {
+    width: 100%;
+    min-width: 0;
+    padding: 0.5rem 0.75rem;
+    background: var(--background);
+    border: 1px solid var(--input);
+    border-radius: var(--radius);
+    color: var(--text-primary);
+    font-size: 0.875rem;
+    transition:
+      border-color 0.15s ease,
+      box-shadow 0.15s ease;
+    outline: none;
+    box-sizing: border-box;
+  }
+  .input:focus {
+    border-color: var(--ring);
+    box-shadow: 0 0 0 3px var(--accent-subtle);
+  }
+  .input::placeholder {
+    color: var(--text-muted);
+  }
 
-select.input {
-  appearance: none;
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23a1a1aa' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M2 5l6 6 6-6'/%3e%3c/svg%3e");
-  background-repeat: no-repeat;
-  background-position: right 0.5rem center;
-  background-size: 12px;
-  padding-right: 2rem;
-  cursor: pointer;
-}
-select.input option {
-  background: var(--popover);
-  color: var(--text-primary);
-  padding: 0.5rem;
+  select.input {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23a1a1aa' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M2 5l6 6 6-6'/%3e%3c/svg%3e");
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 12px;
+    padding-right: 2rem;
+    cursor: pointer;
+  }
+  select.input option {
+    background: var(--popover);
+    color: var(--text-primary);
+    padding: 0.5rem;
+  }
 }
 
 @keyframes fadeIn {
@@ -601,4 +686,73 @@ a:focus-visible {
     outline-width: 2px;
     outline-offset: 2px;
   }
+}
+
+/* R-39: interactive affordance. Tailwind v4 resets buttons to
+   cursor: default, so every enabled control must say it is clickable
+   and every disabled one must say it is not. */
+@layer base {
+  button:not(:disabled),
+  input[type='checkbox']:not(:disabled),
+  input[type='radio']:not(:disabled),
+  label:has(input[type='checkbox']),
+  label:has(input[type='radio']),
+  [role='button']:not([aria-disabled='true']),
+  [role='tab'],
+  [role='switch'],
+  select:not(:disabled),
+  summary {
+    cursor: pointer;
+  }
+  button:disabled,
+  [aria-disabled='true'],
+  input:disabled,
+  select:disabled,
+  textarea:disabled {
+    cursor: not-allowed;
+  }
+}
+
+/* R-03: touch target. 44 px is the smallest a thumb hits reliably; the
+   query keys off the pointer, not the width, so a tablet at 1024 px
+   gets it too. Inline links ignore min-width/min-height, so text links
+   inside paragraphs are untouched. */
+@media (pointer: coarse) {
+  a[href],
+  button,
+  select,
+  summary,
+  textarea,
+  input:not([type='checkbox']):not([type='radio']):not([type='hidden']),
+  [role='button'],
+  [role='tab'],
+  [role='switch'],
+  label:has(input[type='checkbox']),
+  label:has(input[type='radio']) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* R-03: scroll affordance. Fades the edge of a horizontal strip that
+   still has content past it, so a clipped tab row says it scrolls.
+   The component sets --fade-left / --fade-right to 0px or the fade
+   size. */
+.scroll-fade {
+  --fade-left: 0px;
+  --fade-right: 0px;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--fade-left),
+    #000 calc(100% - var(--fade-right)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 var(--fade-left),
+    #000 calc(100% - var(--fade-right)),
+    transparent 100%
+  );
 }

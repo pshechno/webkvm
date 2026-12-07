@@ -26,20 +26,32 @@ var (
 	// ErrDomainNotRunning is returned when an operation (e.g. serial
 	// console) requires the instance to be running.
 	ErrDomainNotRunning = errors.New("the VM must be running to use the console")
+	// ErrIOMMUDisabled is returned when the host cannot use PCI passthrough.
+	ErrIOMMUDisabled = errors.New("PCI passthrough requires IOMMU to be enabled on the host")
 	// ErrNoSerialDevice is returned when the instance has no serial or
 	// console device. It is terminal: retrying cannot make one appear,
 	// so console callers must report it instead of waiting out a grace
 	// period.
 	ErrNoSerialDevice = errors.New("this VM has no serial console device; add one to its hardware to use the text console")
 	// ErrDomainNotPaused is returned when a resume targets a VM that is
-	// not paused (or a suspend a VM that is already paused).
+	// not paused.
 	ErrDomainNotPaused = errors.New("the VM is not paused")
+	// ErrDomainAlreadyPaused is returned when a suspend targets a VM that is
+	// already paused.
+	ErrDomainAlreadyPaused = errors.New("the VM is already paused")
 	// ErrDomainAlreadyRunning is returned when a start targets a VM that
 	// is already running.
 	ErrDomainAlreadyRunning = errors.New("the VM is already running")
 	// ErrDomainMustBeStoppedToRename is returned when a rename targets a
 	// VM that is still running (libvirt only renames inactive domains).
 	ErrDomainMustBeStoppedToRename = errors.New("the VM must be stopped to rename it")
+	ErrSPICEUnavailable            = errors.New("SPICE is unavailable on the target host; choose VNC or no graphics")
+	// ErrExistingDiskInUse is returned when attaching a disk already used by another VM.
+	ErrExistingDiskInUse = errors.New("the selected disk is in use by another VM")
+	// ErrDeviceStillAttached is returned when a live device detach was accepted
+	// by the hypervisor but the device remained in the running domain's live XML,
+	// leaving the persistent configuration unchanged.
+	ErrDeviceStillAttached = errors.New("the device is still attached to the running VM; the persistent configuration was not changed — reboot the VM or retry")
 	// ErrDomainMustBeStoppedToClone is returned when a clone targets a
 	// VM that is still running (its disk can't be safely copied while
 	// QEMU holds the write lock).
@@ -87,14 +99,19 @@ var (
 	// map it to HTTP 501 Not Implemented.
 	ErrNotImplemented = errors.New("this operation is not supported by the current hypervisor backend")
 
+	// ErrNotFound is returned when an instance does not exist on any
+	// backend. Handlers map it to a generic 404 instead of echoing the
+	// hypervisor's internal error (SEG-6).
+	ErrNotFound = errors.New("instance not found")
+
 	// ErrForbidden is returned when a request asks for something the caller's
 	// role does not allow (privileged containers, non-default profiles...).
 	// Handlers map it to 403.
 	ErrForbidden = errors.New("forbidden")
-	// ErrNoPhysicalBridge is the fatal error surfaced when the host has no
-	// physical Linux bridge (vmbr0/br0 attached to a physical NIC). WebKVM
-	// requires shared Layer-2 (Proxmox-style): KVM and Incus must land on
-	// the real LAN, never on an intermediate NAT/virtual bridge.
+	// ErrNoPhysicalBridge is returned when the host has no physical Linux
+	// bridge for automatic network selection. An explicitly named existing
+	// Linux bridge (including NAT) is accepted; only the empty/default path
+	// insists on shared Layer-2.
 	ErrNoPhysicalBridge = errors.New("no physical bridge found on host; please configure a Linux bridge (vmbr0 or br0) attached to your physical NIC")
 	// ErrNetworkInUse is returned when a bridge still has a live
 	// VM/container interface attached — the caller must detach it (or
@@ -115,6 +132,28 @@ var (
 	// names a volume that does not exist. Handlers map it to HTTP 404,
 	// not 500.
 	ErrVolumeNotFound = errors.New("storage volume not found")
+
+	// ErrNotClustered is returned by cluster operations when the Incus
+	// daemon is not a cluster member.
+	ErrNotClustered = errors.New("incus is not clustered")
+	// ErrMemberNotFound is returned when a named cluster member does not
+	// exist. Handlers map it to 404 (or 400 for a create target).
+	ErrMemberNotFound = errors.New("cluster member not found")
+	// ErrMemberOffline is returned when an operation needs an online
+	// cluster member and the named one is not. Handlers map it to 409.
+	ErrMemberOffline = errors.New("cluster member is offline")
+	// ErrNeedsStop is returned when moving a running instance without
+	// live migration: it must be stopped first. Handlers map it to 409.
+	ErrNeedsStop = errors.New("the instance must be stopped to move it without live migration")
+	// ErrSameMember is returned when a move targets the member that
+	// already hosts the instance. Handlers map it to 400/409.
+	ErrSameMember = errors.New("the instance already runs on that cluster member")
+	// ErrInvalidInput is returned when caller-supplied parameters fail validation.
+	ErrInvalidInput = errors.New("invalid input")
+	// ErrDeviceNotFound is returned when a requested device does not exist on the instance.
+	ErrDeviceNotFound = errors.New("device not found")
+	// ErrDeviceAlreadyExists is returned when attaching a named device whose name is already taken.
+	ErrDeviceAlreadyExists = errors.New("device already exists")
 )
 
 // ExportBackupOptions controls a backup export stream.
@@ -356,6 +395,7 @@ type Backend interface {
 	// --- Disks / devices / USB ---
 	AttachDisk(id string, req models.AttachDiskRequest) error
 	DetachDisk(id, target string) error
+	DetachDiskConfigOnly(id, target string) error
 	ChangeDiskBus(id, target, newBus string) error
 	UpdateDiskSource(id, target, source string) error
 	ResizeDomainDisk(ctx context.Context, id, target string, newSizeGB int64) (int64, error)
@@ -367,6 +407,7 @@ type Backend interface {
 	RunCloudInitReprovision(id string) error
 	AttachNetworkIface(id string, req models.AttachNetRequest) error
 	DetachNetworkIface(id, mac string) error
+	DetachNetworkIfaceConfigOnly(id, mac string) error
 	UpdateNetworkIface(id, oldMAC string, req models.UpdateNetIfaceRequest) error
 	AttachUSBDevice(id, vendorID, productID string) error
 	DetachUSBDevice(id, vendorID, productID string) error
@@ -377,8 +418,10 @@ type Backend interface {
 	GetHostPCIPreflight() (models.PCIPreflightInfo, error)
 	BindHostPCIDeviceVFIO(address string) error
 	UnbindHostPCIDeviceVFIO(address string) error
-	AttachSharedFolder(id, hostPath, tag string, readOnly bool) error
+	AttachSharedFolder(id, hostPath, tag string, readOnly, shift bool) error
 	DetachSharedFolder(id, tag string) error
+	AttachProxyDevice(id string, req models.AttachProxyRequest) error
+	DetachProxyDevice(id, name string) error
 
 	// --- Snapshots ---
 	ListSnapshots(domainID string) ([]models.Snapshot, error)
@@ -551,4 +594,39 @@ func InferPoolPurpose(name string) string {
 func BindHelpers(isBridge, isNetwork func(string) bool) {
 	isManagedBridge = isBridge
 	isManagedNetwork = isNetwork
+}
+
+// MemberInfo is the read-only view of one Incus cluster member. It
+// contains no credentials.
+type MemberInfo struct {
+	Name          string   `json:"name"`
+	URL           string   `json:"url"`
+	Status        string   `json:"status"`
+	Message       string   `json:"message"`
+	Roles         []string `json:"roles"`
+	Database      bool     `json:"database"`
+	Architecture  string   `json:"architecture"`
+	FailureDomain string   `json:"failure_domain"`
+	Description   string   `json:"description"`
+}
+
+// ClusterBackend is an OPTIONAL extension of Backend implemented by
+// backends that sit on a cluster (the Incus adapter). It is deliberately
+// not part of Backend so KVM and test doubles keep compiling. Callers
+// discover it with a type assertion, or through Combined.Cluster().
+type ClusterBackend interface {
+	// ClusterMembers lists the cluster members (empty when not clustered).
+	ClusterMembers() ([]MemberInfo, error)
+	// MoveInstance moves instance id to targetMember. live requests live
+	// migration (containers need CRIU/stateful support); without it a
+	// running instance is refused with ErrNeedsStop. Moving to the member
+	// that already hosts it returns ErrSameMember.
+	MoveInstance(ctx context.Context, id string, targetMember string, live bool) error
+	// EvacuateMember evacuates a member; mode is "" (cluster default),
+	// "stop", "migrate", "live-migrate"... as accepted by Incus.
+	EvacuateMember(ctx context.Context, name string, mode string) error
+	// RestoreMember restores a previously evacuated member.
+	RestoreMember(ctx context.Context, name string) error
+	// InstanceLocation returns the member currently hosting instance id.
+	InstanceLocation(id string) (string, error)
 }

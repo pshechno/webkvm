@@ -1,21 +1,21 @@
 <script>
-  // PCI passthrough section extracted from routes/VmDetail.svelte —
-  // markup, texts and behaviour unchanged (admin only, KVM only).
+  import { onMount } from 'svelte';
+  import { api, auth } from '$lib/stores/auth.svelte.js';
+  import { t } from '$lib/i18n.svelte.js';
+  import { toast } from '$lib/components/ui/toast';
   import BlockCard from '$lib/components/BlockCard.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import PciPreflightPanel from '$lib/components/PciPreflightPanel.svelte';
   import PciGroupCard from '$lib/components/PciGroupCard.svelte';
-  import { t } from '$lib/i18n.svelte.js';
-  import { api } from '$lib/stores/auth.svelte.js';
-  import { toast } from '$lib/components/ui/toast';
 
-  let { vmId, vm, actionLoading = $bindable(''), onLoad } = $props();
+  let { vm = {}, vmId = '', _isContainerVm = false, load } = $props();
 
   let hostPCIGroups = $state([]);
   let hostPCIError = $state('');
   let hostPCILoaded = false;
   let hostPCIPreflight = $state(null);
   let pciPreflightLoading = $state(false);
+  let actionLoading = $state('');
 
   async function loadHostPCIPreflight() {
     pciPreflightLoading = true;
@@ -40,10 +40,7 @@
       hostPCILoaded = false;
     }
   }
-  $effect(() => {
-    loadHostPCIDevices();
-    loadHostPCIPreflight();
-  });
+
   async function attachPCIGroup(group) {
     actionLoading = 'pci';
     try {
@@ -52,7 +49,7 @@
         group.devices.map((d) => d.address)
       );
       toast.success(t('vmDetail.pciDeviceAttached'));
-      await onLoad();
+      await load?.();
       await loadHostPCIDevices(true);
     } catch (e) {
       toast.error(e.message);
@@ -60,12 +57,13 @@
       actionLoading = '';
     }
   }
+
   async function detachPCI(address) {
     actionLoading = 'pci';
     try {
       await api.detachPCIDevice(vmId, address);
       toast.success(t('vmDetail.pciDeviceDetached'));
-      await onLoad();
+      await load?.();
       await loadHostPCIDevices(true);
     } catch (e) {
       toast.error(e.message);
@@ -73,6 +71,7 @@
       actionLoading = '';
     }
   }
+
   async function unbindPCIDevice(address) {
     actionLoading = 'pci';
     try {
@@ -86,6 +85,13 @@
       actionLoading = '';
     }
   }
+
+  onMount(() => {
+    if (auth.isAdmin()) {
+      loadHostPCIDevices();
+      loadHostPCIPreflight();
+    }
+  });
 </script>
 
 <BlockCard bid="pci" title={t('vmDetail.pciDevices')}>
@@ -95,7 +101,7 @@
       <div class="text-xs font-medium text-muted-foreground mb-1.5">
         {t('vmDetail.pciAttached')}
       </div>
-      {#if !vm.pci_devices || vm.pci_devices.length === 0}
+      {#if !vm?.pci_devices || vm.pci_devices.length === 0}
         <p class="text-sm text-muted-foreground">{t('vmDetail.pciNoneAttached')}</p>
       {:else}
         <div class="space-y-1.5">
@@ -136,8 +142,7 @@
               loadHostPCIDevices(true);
               loadHostPCIPreflight();
             }}
-            class="text-xs text-accent hover:text-accent-hover"
-            >{t('common.refresh')}</button
+            class="text-xs text-accent hover:text-accent-hover">{t('common.refresh')}</button
           >
         </div>
         {#if hostPCIError}
@@ -145,11 +150,12 @@
         {:else if hostPCIGroups.length === 0}
           <EmptyState compact icon="circuitBoard" title={t('vmDetail.pciNoneFound')} />
         {:else}
+          <p class="mb-2 text-xs text-muted-foreground">{t('vmDetail.pciGroupWarning')}</p>
           <div class="space-y-2">
             {#each hostPCIGroups as group (group.group)}
               <PciGroupCard
                 {group}
-                vmState={vm.state}
+                vmState={vm?.state}
                 loading={actionLoading === 'pci'}
                 onattach={attachPCIGroup}
                 onunbind={unbindPCIDevice}

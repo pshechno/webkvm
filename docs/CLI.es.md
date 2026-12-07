@@ -67,6 +67,15 @@ webkvm-cli logout
 | `webkvm-cli status` | Comprobación de salud (`GET /api/health`): imprime `status`, `data_dir` y si libvirt responde. |
 | `webkvm-cli info` | Resumen del host (`GET /api/host`): CPU, memoria, hipervisor y capacidades. |
 | `webkvm-cli restart` | Pide al backend que se reinicie (`POST /api/system/restart`). Solo administradores. |
+| `webkvm-cli settings reboot` | Reinicia toda la máquina anfitriona (`POST /api/host/reboot`). Solo administradores. |
+
+## Actualizaciones del Host (`updates`)
+
+| Comando | Qué hace |
+|---------|----------|
+| `webkvm-cli updates list` | Lista las actualizaciones disponibles (total, seguridad, reinicio pendiente). |
+| `webkvm-cli updates refresh` | Refresca los repositorios de paquetes (`POST /api/host/updates/refresh`). |
+| `webkvm-cli updates upgrade [pkg...]` | Actualiza todos los paquetes, o solo los indicados (`POST /api/host/updates/upgrade`). |
 
 ---
 
@@ -75,7 +84,8 @@ webkvm-cli logout
 | Comando | Qué hace |
 |---------|----------|
 | `webkvm-cli backup targets` | Lista los destinos de copia configurados. |
-| `webkvm-cli backup run` | Lanza una copia ahora. |
+| `webkvm-cli backup run <target>` | Lanza una copia ahora. |
+| `webkvm-cli backup prune <target>` | Aplica la política de retención y poda copias obsoletas bajo demanda. |
 | `webkvm-cli backup jobs` | Lista los trabajos de copia con estado, inicio y tamaño. |
 | `webkvm-cli backup schedules` | Lista las copias programadas. |
 
@@ -222,6 +232,10 @@ webkvm-cli host disks probe /opt/webkvm/pools/webkvm-disks/ubuntu-26.04.qcow2
 
 # Inspección profunda (SO/particiones, requiere libguestfs en el host; usa un job)
 webkvm-cli host disks probe /opt/webkvm/pools/webkvm-disks/ubuntu-26.04.qcow2 --deep
+
+# Desmontar un disco, partición o punto de montaje no perteneciente al sistema y limpiar unidades systemd
+webkvm-cli host disks unmount /mnt/data
+webkvm-cli host disks unmount /dev/sdb1
 ```
 
 ---
@@ -255,18 +269,31 @@ webkvm-cli snippets delete <snippet-id>
 ## Gestión de Redes (`networks`)
 
 ```bash
-# Listar redes y bridges
+# Listar redes y bridges (incluye estado VLAN-aware)
 webkvm-cli networks list
 
 # Ver detalle de configuración de una red
 webkvm-cli networks show vmbr0
 
+# Crear un bridge puro de Capa 2 (switch virtual, sin IP en host)
+webkvm-cli networks create br-lan --kind isolated
+
+# Crear un switch virtual con troncal VLAN-aware 802.1Q
+webkvm-cli networks create br-trunk --kind isolated --vlan-aware
+
+# Crear una red NAT de Capa 3 con DHCP
+webkvm-cli networks create br-nat --kind nat --cidr 10.50.0.0/24 --dhcp
+
+# Crear un bridge directo enlazado a una interfaz física
+webkvm-cli networks create br-ext --kind direct --iface eth1 --vlan-aware
+
 # Consultar concesiones DHCP activas
 webkvm-cli networks leases vmbr1
 
-# Iniciar o detener un bridge de red
+# Iniciar, detener o eliminar un bridge de red
 webkvm-cli networks start <nombre>
 webkvm-cli networks stop <nombre>
+webkvm-cli networks delete <nombre>
 ```
 
 ---
@@ -309,6 +336,10 @@ webkvm-cli users list
 
 # Crear cuenta de operador
 webkvm-cli users create operador1 "ClaveSegura123!" --role operator --email user@example.com
+
+# Actualizar contraseña, rol, email o estado activo de un usuario
+webkvm-cli users update operador1 --password "NuevaClave456!" --role admin
+webkvm-cli users update operador1 --active false
 
 # Eliminar cuenta
 webkvm-cli users delete operador1

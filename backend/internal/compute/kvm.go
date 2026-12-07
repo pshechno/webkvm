@@ -47,10 +47,18 @@ func kvmErr(err error) error {
 		return ErrNoSerialDevice
 	case errors.Is(err, libvirt.ErrDomainNotPaused):
 		return ErrDomainNotPaused
+	case errors.Is(err, libvirt.ErrDomainAlreadyPaused):
+		return ErrDomainAlreadyPaused
 	case errors.Is(err, libvirt.ErrDomainAlreadyRunning):
 		return ErrDomainAlreadyRunning
 	case errors.Is(err, libvirt.ErrDomainMustBeStoppedToRename):
 		return ErrDomainMustBeStoppedToRename
+	case errors.Is(err, libvirt.ErrSPICEUnavailable):
+		return ErrSPICEUnavailable
+	case errors.Is(err, libvirt.ErrIOMMUDisabled):
+		return ErrIOMMUDisabled
+	case errors.Is(err, libvirt.ErrExistingDiskInUse):
+		return ErrExistingDiskInUse
 	case errors.Is(err, libvirt.ErrDomainMustBeStoppedToClone):
 		return ErrDomainMustBeStoppedToClone
 	case errors.Is(err, libvirt.ErrDomainMustBeStoppedToMove):
@@ -74,6 +82,8 @@ func kvmErr(err error) error {
 			libvirt.ErrInsufficientSpace.Error()+": "))
 	case errors.Is(err, libvirt.ErrMemorySnapshotRequiresRunning):
 		return ErrMemorySnapshotRequiresRunning
+	case errors.Is(err, libvirt.ErrDeviceStillAttached):
+		return ErrDeviceStillAttached
 	}
 	return err
 }
@@ -87,9 +97,16 @@ func (b *KVMBackend) GetDomain(id string) (models.VM, error) {
 }
 func (b *KVMBackend) DomainExists(name string) (bool, error) { return b.lv.DomainExists(name) }
 func (b *KVMBackend) CreateDomain(req models.CreateVMRequest) (models.VM, error) {
-	return b.lv.CreateDomain(req)
+	if strings.TrimSpace(req.RawIDMap) != "" {
+		return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on Incus containers", ErrInvalidInput)
+	}
+	vm, err := b.lv.CreateDomain(req)
+	return vm, kvmErr(err)
 }
 func (b *KVMBackend) UpdateDomain(id string, req models.UpdateVMRequest) (models.VM, error) {
+	if req.RawIDMap != nil && strings.TrimSpace(*req.RawIDMap) != "" {
+		return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on Incus containers", ErrInvalidInput)
+	}
 	vm, err := b.lv.UpdateDomain(id, req)
 	if err != nil {
 		return models.VM{}, kvmErr(err)
@@ -151,9 +168,17 @@ func (b *KVMBackend) SetIncusImagesVolume(pool, volume string) error {
 // --- Disks / devices / USB ---
 
 func (b *KVMBackend) AttachDisk(id string, req models.AttachDiskRequest) error {
+	if req.Shift {
+		return fmt.Errorf("%w: shift is only supported for Incus container bind mounts", ErrNotImplemented)
+	}
 	return b.lv.AttachDisk(id, req)
 }
-func (b *KVMBackend) DetachDisk(id, target string) error { return b.lv.DetachDisk(id, target) }
+func (b *KVMBackend) DetachDisk(id, target string) error {
+	return kvmErr(b.lv.DetachDisk(id, target))
+}
+func (b *KVMBackend) DetachDiskConfigOnly(id, target string) error {
+	return kvmErr(b.lv.DetachDiskConfigOnly(id, target))
+}
 func (b *KVMBackend) ChangeDiskBus(id, target, newBus string) error {
 	return b.lv.ChangeDiskBus(id, target, newBus)
 }
@@ -170,7 +195,10 @@ func (b *KVMBackend) AttachNetworkIface(id string, req models.AttachNetRequest) 
 	return b.lv.AttachNetworkIface(id, req)
 }
 func (b *KVMBackend) DetachNetworkIface(id, mac string) error {
-	return b.lv.DetachNetworkIface(id, mac)
+	return kvmErr(b.lv.DetachNetworkIface(id, mac))
+}
+func (b *KVMBackend) DetachNetworkIfaceConfigOnly(id, mac string) error {
+	return kvmErr(b.lv.DetachNetworkIfaceConfigOnly(id, mac))
 }
 func (b *KVMBackend) UpdateNetworkIface(id, oldMAC string, req models.UpdateNetIfaceRequest) error {
 	return b.lv.UpdateNetworkIface(id, oldMAC, req)
@@ -185,7 +213,7 @@ func (b *KVMBackend) ListHostUSBDevices() ([]models.USBDevice, error) {
 	return b.lv.ListHostUSBDevices()
 }
 func (b *KVMBackend) AttachPCIDevice(id string, addresses []string) error {
-	return b.lv.AttachPCIDevice(id, addresses)
+	return kvmErr(b.lv.AttachPCIDevice(id, addresses))
 }
 func (b *KVMBackend) DetachPCIDevice(id, address string) error {
 	return b.lv.DetachPCIDevice(id, address)
@@ -202,11 +230,20 @@ func (b *KVMBackend) BindHostPCIDeviceVFIO(address string) error {
 func (b *KVMBackend) UnbindHostPCIDeviceVFIO(address string) error {
 	return b.lv.UnbindPCIDeviceVFIO(address)
 }
-func (b *KVMBackend) AttachSharedFolder(id, hostPath, tag string, readOnly bool) error {
+func (b *KVMBackend) AttachSharedFolder(id, hostPath, tag string, readOnly, shift bool) error {
+	if shift {
+		return fmt.Errorf("%w: shift is only supported for Incus container bind mounts", ErrNotImplemented)
+	}
 	return b.lv.AttachSharedFolder(id, hostPath, tag, readOnly)
 }
 func (b *KVMBackend) DetachSharedFolder(id, tag string) error {
 	return b.lv.DetachSharedFolder(id, tag)
+}
+func (b *KVMBackend) AttachProxyDevice(id string, req models.AttachProxyRequest) error {
+	return ErrNotImplemented
+}
+func (b *KVMBackend) DetachProxyDevice(id, name string) error {
+	return ErrNotImplemented
 }
 
 // --- Snapshots ---

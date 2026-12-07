@@ -34,6 +34,10 @@ func (v *viewerBackend) GetVNCInfo(string) (compute.GraphicsInfo, error) {
 	return compute.GraphicsInfo{}, nil
 }
 
+func (v *viewerBackend) GetSPICEInfo(string) (compute.GraphicsInfo, error) {
+	return compute.GraphicsInfo{}, nil
+}
+
 func (v *viewerBackend) GetDomain(string) (models.VM, error) {
 	return models.VM{Name: "vm1"}, nil
 }
@@ -76,7 +80,7 @@ func liveRouter(t *testing.T, username, role string, perms *models.UserPermissio
 		&config.Config{DataDir: dir},
 		nil, &viewerBackend{owner: username}, authMgr, nil, nil, nil, us, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil,
 	)
 	return r, token
 }

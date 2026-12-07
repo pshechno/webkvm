@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -329,7 +330,7 @@ func (h *Handler) ListHostDisks(w http.ResponseWriter, r *http.Request) {
 
 		// Check top-level mountpoints
 		for _, m := range dev.MountPoints {
-			if m == "/" || m == "/boot" || strings.HasPrefix(m, "/boot/") || m == "/etc" {
+			if isProtectedSystemMount(m) {
 				isSystem = true
 			}
 		}
@@ -346,7 +347,7 @@ func (h *Handler) ListHostDisks(w http.ResponseWriter, r *http.Request) {
 				partPaths = append(partPaths, child.Path)
 			}
 			for _, m := range child.MountPoints {
-				if m == "/" || m == "/boot" || strings.HasPrefix(m, "/boot/") || m == "/etc" {
+				if isProtectedSystemMount(m) {
 					isSystem = true
 				}
 			}
@@ -411,6 +412,55 @@ func (h *Handler) ListHostDisks(w http.ResponseWriter, r *http.Request) {
 			MountPools:   ms.Pools,
 			MountDetail:  mountDetail(ms),
 		})
+	}
+
+	// Also surface active Linux MD RAID arrays as top-level storage devices
+	if mdArrays, err := mdraid.List(); err == nil {
+		for _, arr := range mdArrays {
+			alreadyPresent := false
+			for _, d := range disks {
+				if d.Path == arr.Device {
+					alreadyPresent = true
+					break
+				}
+			}
+			if alreadyPresent {
+				continue
+			}
+
+			ms := mountTable.ForDisk(arr.Device, nil)
+			mountPoints := []string{}
+			var fsType string
+			if out, err := exec.CommandContext(ctx, "blkid", "-s", "TYPE", "-o", "value", arr.Device).Output(); err == nil {
+				fsType = strings.TrimSpace(string(out))
+			}
+			for _, mp := range ms.MountPoints {
+				if mp != "" && !containsString(mountPoints, mp) {
+					mountPoints = append(mountPoints, mp)
+				}
+			}
+
+			disks = append(disks, models.HostDisk{
+				Name:         arr.Name,
+				Path:         arr.Device,
+				Size:         arr.Size,
+				SizeHuman:    arr.SizeHuman,
+				Type:         "raid",
+				FSType:       fsType,
+				MountPoints:  mountPoints,
+				Model:        fmt.Sprintf("Linux Software RAID (%s)", arr.Level),
+				Serial:       fmt.Sprintf("md-%s", arr.State),
+				Rotational:   false,
+				Transport:    "md",
+				IsSystem:     ms.HasSystemMount(),
+				Children:     nil,
+				MountState:   string(ms.Status()),
+				MountSources: ms.SourceStrings(),
+				MountUnits:   ms.Units,
+				MountPools:   ms.Pools,
+				MountDetail:  mountDetail(ms),
+			})
+		}
 	}
 
 	// Probe SMART telemetry concurrently across all disks to minimize response latency
@@ -492,6 +542,13 @@ func (h *Handler) InitHostDiskDirectory(w http.ResponseWriter, r *http.Request) 
 	req.MountPoint = strings.TrimSpace(req.MountPoint)
 	req.Filesystem = strings.ToLower(strings.TrimSpace(req.Filesystem))
 
+	mode, err := normalizeDiskMode(req.Mode)
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Mode = mode
+
 	if !safeDiskPathRE.MatchString(req.DiskPath) {
 		jsonErr(w, http.StatusBadRequest, "invalid or unsafe disk path: "+req.DiskPath)
 		return
@@ -512,132 +569,392 @@ func (h *Handler) InitHostDiskDirectory(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
-	if req.Mode != "format" && req.Mode != "mount" {
-		req.Mode = "format"
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	out, isGuard, err := h.executeInitHostDisk(ctx, req)
+	if err != nil {
+		if isGuard {
+			diskGuardErr(w, err)
+			return
+		}
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
+
+	h.audit.Log(auditFor(r, "host.disk_init_directory", req.DiskPath, map[string]any{
+		"mode":            req.Mode,
+		"mount_point":     out.MountPoint,
+		"device":          out.TargetDevice,
+		"filesystem":      out.Filesystem,
+		"volume_name":     req.VolumeName,
+		"mount_options":   out.MountOptions,
+		"mounted":         out.Mounted,
+		"mount_deferred":  out.MountDeferred,
+		"create_pool":     req.CreatePool,
+		"pools":           out.Pools,
+		"subfolders":      out.Subfolders,
+		"register_backup": req.RegisterBackupTarget,
+	}))
+
+	jsonResp(w, http.StatusOK, map[string]any{
+		"status":         "initialized",
+		"mode":           req.Mode,
+		"disk":           req.DiskPath,
+		"device":         out.TargetDevice,
+		"mount_point":    out.MountPoint,
+		"filesystem":     out.Filesystem,
+		"mount_options":  out.MountOptions,
+		"mounted":        out.Mounted,
+		"mount_deferred": out.MountDeferred,
+		"pools":          out.Pools,
+		"subfolders":     out.Subfolders,
+	})
+}
+
+type initHostDiskOutput struct {
+	TargetDevice  string       `json:"device"`
+	MountPoint    string       `json:"mount_point"`
+	Filesystem    string       `json:"filesystem"`
+	MountOptions  string       `json:"mount_options"`
+	Mounted       bool         `json:"mounted"`
+	MountDeferred bool         `json:"mount_deferred"`
+	Pools         []PoolResult `json:"pools"`
+	Subfolders    []string     `json:"subfolders"`
+}
+
+// normalizeDiskMode defaults an omitted mode to "format" (the historical
+// behaviour) but rejects unknown values instead of silently formatting a
+// disk the caller may have asked to mount.
+func normalizeDiskMode(in string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(in))
+	switch m {
+	case "":
+		return "format", nil
+	case "format", "mount":
+		return m, nil
+	default:
+		return "", fmt.Errorf("invalid mode %q: use 'format' or 'mount'", in)
+	}
+}
+
+// renderHostMountUnit renders the .mount unit for a WebKVM-initialized disk.
+// It must never declare After=local-fs.target: target units implicitly order
+// After= everything they pull in via WantedBy=, so that After= closes an
+// ordering cycle and systemd deletes the automount start job at boot, leaving
+// the disk unmounted (issue #14). DefaultDependencies are intentionally kept
+// so the mount still orders before umount.target on shutdown; nofail keeps a
+// missing device from hanging the boot.
+func renderHostMountUnit(volumeName, what, where, fsType, options string) string {
+	return fmt.Sprintf(`[Unit]
+Description=WebKVM Mount for %s (%s)
+StartLimitIntervalSec=0
+
+[Mount]
+What=%s
+Where=%s
+Type=%s
+Options=%s
+
+[Install]
+WantedBy=local-fs.target
+`, volumeName, where, what, where, fsType, options)
+}
+
+// renderHostAutomountUnit renders the paired .automount unit. With default
+// dependencies it implicitly gains Before=local-fs.target, which is the
+// correct anchor; an explicit After=local-fs.target here is what created the
+// issue #14 cycle.
+func renderHostAutomountUnit(volumeName, where string) string {
+	return fmt.Sprintf(`[Unit]
+Description=WebKVM Automount for %s (%s)
+StartLimitIntervalSec=0
+
+[Automount]
+Where=%s
+TimeoutIdleSec=60
+
+[Install]
+WantedBy=local-fs.target
+`, volumeName, where, where)
+}
+
+// isWebKVMGeneratedUnit reports whether unit content was produced by WebKVM's
+// disk templates. The reconcile below only ever rewrites these files.
+func isWebKVMGeneratedUnit(content string) bool {
+	return strings.Contains(content, "Description=WebKVM Mount for ") ||
+		strings.Contains(content, "Description=WebKVM Automount for ")
+}
+
+// hasBrokenMountUnitSignature reports whether unit content predates the
+// issue #14 fix: the explicit After=local-fs.target cycle, the
+// DefaultDependencies=no shutdown-ordering loss, or fstab-only x-systemd
+// options on a native .mount unit.
+func hasBrokenMountUnitSignature(content string) bool {
+	if strings.Contains(content, "After=local-fs.target") || strings.Contains(content, "DefaultDependencies=no") {
+		return true
+	}
+	for _, line := range strings.Split(content, "\n") {
+		if opt, ok := strings.CutPrefix(line, "Options="); ok {
+			for o := range strings.SplitSeq(opt, ",") {
+				if o == "x-systemd.automount" || strings.HasPrefix(o, "x-systemd.idle-timeout") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// unitKey looks up a key=value line inside the first matching INI section of
+// unit content, e.g. What=/dev/... from [Mount].
+func unitSectionValue(content, section, key string) string {
+	inSection := false
+	for line := range strings.SplitSeq(content, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inSection = line == "["+section+"]"
+			continue
+		}
+		if inSection {
+			if v, ok := strings.CutPrefix(line, key+"="); ok {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return ""
+}
+
+// repairGeneratedMountUnitFile rewrites a single broken WebKVM-generated unit
+// file in place with the current templates. Returns whether it rewrote.
+func repairGeneratedMountUnitFile(path string) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	content := string(raw)
+	if !isWebKVMGeneratedUnit(content) || !hasBrokenMountUnitSignature(content) {
+		return false, nil
+	}
+	isMount := strings.HasSuffix(path, ".mount")
+	var out string
+	if isMount {
+		what := unitSectionValue(content, "Mount", "What")
+		where := unitSectionValue(content, "Mount", "Where")
+		fsType := unitSectionValue(content, "Mount", "Type")
+		options := unitSectionValue(content, "Mount", "Options")
+		if what == "" || where == "" || fsType == "" {
+			return false, fmt.Errorf("%s: missing Mount fields, refusing to rewrite", path)
+		}
+		// Mount points are restricted to these roots at creation time
+		// (validateMountPoint); enforce it again here so a tampered
+		// Where= cannot steer the rewrite.
+		if !slices.Contains(allowedMountRoots, mountRootOf(where)) {
+			return false, fmt.Errorf("%s: mount point %q outside allowed roots", path, where)
+		}
+		var kept []string
+		for o := range strings.SplitSeq(options, ",") {
+			if o == "" || o == "x-systemd.automount" || strings.HasPrefix(o, "x-systemd.idle-timeout") {
+				continue
+			}
+			kept = append(kept, o)
+		}
+		out = renderHostMountUnit(volumeNameFromUnitDescription(content), what, where, fsType, strings.Join(kept, ","))
+	} else {
+		where := unitSectionValue(content, "Automount", "Where")
+		if where == "" {
+			return false, fmt.Errorf("%s: missing Automount Where, refusing to rewrite", path)
+		}
+		if !slices.Contains(allowedMountRoots, mountRootOf(where)) {
+			return false, fmt.Errorf("%s: mount point %q outside allowed roots", path, where)
+		}
+		out = renderHostAutomountUnit(volumeNameFromUnitDescription(content), where)
+	}
+	if err := os.WriteFile(path, []byte(out), 0644); err != nil {
+		return false, fmt.Errorf("rewrite %s: %w", path, err)
+	}
+	return true, nil
+}
+
+func mountRootOf(where string) string {
+	return "/" + strings.SplitN(strings.TrimPrefix(where, "/"), "/", 2)[0] + "/"
+}
+
+func volumeNameFromUnitDescription(content string) string {
+	// Description=WebKVM Mount for <name> (<mountpoint>) — the volume name is
+	// informational only; parse the first word before " (" when present.
+	line := unitSectionValue(content, "Unit", "Description")
+	if rest, ok := strings.CutPrefix(line, "WebKVM Mount for "); ok {
+		return strings.TrimSpace(strings.SplitN(rest, " (", 2)[0])
+	}
+	if rest, ok := strings.CutPrefix(line, "WebKVM Automount for "); ok {
+		return strings.TrimSpace(strings.SplitN(rest, " (", 2)[0])
+	}
+	return ""
+}
+
+// reconcileGeneratedMountUnits repairs existing installs that still carry the
+// issue #14 broken units: those are only regenerated when a disk is
+// re-initialized, so the daemon itself rewrites them once at startup. It
+// disarms affected automounts, rewrites, reloads, and re-arms; it never starts
+// a mount directly (the automount triggers on first access, so a disk that is
+// absent just stays armed).
+func reconcileGeneratedMountUnits(ctx context.Context, dir string) ([]string, error) {
+	paths, err := filepath.Glob(filepath.Join(dir, "*.mount"))
+	if err != nil {
+		return nil, err
+	}
+	automounts, err := filepath.Glob(filepath.Join(dir, "*.automount"))
+	if err != nil {
+		return nil, err
+	}
+	paths = append(paths, automounts...)
+
+	var changed []string
+	var touchedAutomounts []string
+	for _, path := range paths {
+		was, err := repairGeneratedMountUnitFile(path)
+		if err != nil {
+			// One unreadable/foreign unit must not block the rest.
+			continue
+		}
+		if was {
+			changed = append(changed, filepath.Base(path))
+			if strings.HasSuffix(path, ".automount") {
+				touchedAutomounts = append(touchedAutomounts, filepath.Base(path))
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
+
+	// Best-effort lifecycle: disarm stale automount state before the
+	// daemon-reload, then re-arm the repaired ones.
+	for _, name := range touchedAutomounts {
+		_ = exec.CommandContext(ctx, "systemctl", "stop", name).Run()
+	}
+	if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
+		return changed, fmt.Errorf("systemctl daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	for _, name := range touchedAutomounts {
+		if err := exec.CommandContext(ctx, "systemctl", "start", name).Run(); err != nil {
+			// Disk absent: the automount arms fine, so failure here is
+			// unexpected but must not abort the startup repair.
+			continue
+		}
+	}
+	return changed, nil
+}
+
+// ReconcileGeneratedMountUnits is the startup entry point called from
+// cmd/server/main.go against the real unit directory.
+func ReconcileGeneratedMountUnits(ctx context.Context) ([]string, error) {
+	return reconcileGeneratedMountUnits(ctx, "/etc/systemd/system")
+}
+
+func (h *Handler) executeInitHostDisk(ctx context.Context, req models.InitHostDiskRequest) (*initHostDiskOutput, bool, error) {
+	if !safeDiskNameRE.MatchString(req.VolumeName) {
+		return nil, false, fmt.Errorf("invalid volume name")
+	}
+	if err := validateMountPoint(req.MountPoint); err != nil {
+		return nil, false, err
+	}
+	mode, err := normalizeDiskMode(req.Mode)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Mode = mode
 	if _, ok := filesystemByID(req.Filesystem); !ok {
 		req.Filesystem = ""
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-	defer cancel()
-
 	var targetDevice string
 
 	if req.Mode == "mount" {
-		// Non-destructive: locate an existing filesystem on the disk or
-		// any of its partitions. NOTHING is written to the device — no
-		// wipefs, no partitioning, no mkfs.
 		dev, fstype, err := h.findExistingFilesystem(ctx, req.DiskPath, req.Device)
 		if err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
+			return nil, false, err
 		}
-		// Refuse to mount a filesystem that's already mounted somewhere
-		// else — creating a second mountpoint for the same device is
-		// how a live pool ends up duplicated (and then, if someone later
-		// wipes the "old" mountpoint's disk, corrupted).
 		if err := h.assertDeviceNotMountedElsewhere(ctx, dev, req.MountPoint); err != nil {
-			diskGuardErr(w, err)
-			return
+			return nil, true, err
 		}
 		targetDevice = dev
 		req.Filesystem = fstype
 	} else {
-		// Destructive path: refuse if the disk (or any partition on it)
-		// is mounted anywhere — formatting a live, in-use disk is what
-		// caused a real data-loss incident (GPT wiped out from under
-		// two active mountpoints). See assertDiskNotMounted.
 		if err := h.assertDiskNotMounted(ctx, req.DiskPath); err != nil {
-			diskGuardErr(w, err)
-			return
+			return nil, true, err
 		}
-		// Wipe existing headers, then partition+format. A failure here
-		// must be fatal: silently continuing to sgdisk/mkfs on top of
-		// surviving signatures is how a half-wiped disk ends up with
-		// conflicting superblocks.
 		if out, err := exec.CommandContext(ctx, "wipefs", "-a", "-f", req.DiskPath).CombinedOutput(); err != nil {
-			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("wipefs failed: %v (%s)", err, strings.TrimSpace(string(out))))
-			return
+			return nil, false, fmt.Errorf("wipefs failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 
-		// 2. Create GPT partition using sgdisk or parted
-		// Path-injection hardening (backport of upstream c169f5c): the
-		// partition path is derived from user input, so clean and validate
-		// it against the device regex before it reaches exec/stat.
-		cleanDisk := filepath.Clean(req.DiskPath)
-		partitionPath := cleanDisk + "1"
-		if strings.Contains(cleanDisk, "nvme") || strings.Contains(cleanDisk, "loop") {
-			partitionPath = cleanDisk + "p1"
-		}
-		cleanPartition := filepath.Clean(partitionPath)
-		if !safeDiskPathRE.MatchString(cleanPartition) {
-			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("invalid partition path: %s", cleanPartition))
-			return
-		}
-
-		if _, err := exec.LookPath("sgdisk"); err == nil {
-			cmd := exec.CommandContext(ctx, "sgdisk", "--zap-all", cleanDisk)
-			_ = cmd.Run()
-			cmdPart := exec.CommandContext(ctx, "sgdisk", "-n", "1:0:0", "-t", "1:8300", cleanDisk)
-			if out, err := cmdPart.CombinedOutput(); err != nil {
-				jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("partition disk with sgdisk: %v (%s)", err, strings.TrimSpace(string(out))))
-				return
-			}
+		isMD := strings.HasPrefix(req.DiskPath, "/dev/md")
+		if isMD {
+			targetDevice = filepath.Clean(req.DiskPath)
 		} else {
-			cmdPart := exec.CommandContext(ctx, "parted", "-s", cleanDisk, "mklabel", "gpt", "mkpart", "primary", "ext4", "1MiB", "100%")
-			if out, err := cmdPart.CombinedOutput(); err != nil {
-				jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("partition disk with parted: %v (%s)", err, strings.TrimSpace(string(out))))
-				return
+			cleanDisk := filepath.Clean(req.DiskPath)
+			partitionPath := cleanDisk + "1"
+			if strings.Contains(cleanDisk, "nvme") || strings.Contains(cleanDisk, "loop") {
+				partitionPath = cleanDisk + "p1"
+			}
+			cleanPartition := filepath.Clean(partitionPath)
+			if !safeDiskPathRE.MatchString(cleanPartition) {
+				return nil, false, fmt.Errorf("invalid partition path: %s", cleanPartition)
+			}
+
+			if _, err := exec.LookPath("sgdisk"); err == nil {
+				cmd := exec.CommandContext(ctx, "sgdisk", "--zap-all", cleanDisk)
+				_ = cmd.Run()
+				cmdPart := exec.CommandContext(ctx, "sgdisk", "-n", "1:0:0", "-t", "1:8300", cleanDisk)
+				if out, err := cmdPart.CombinedOutput(); err != nil {
+					return nil, false, fmt.Errorf("partition disk with sgdisk: %v (%s)", err, strings.TrimSpace(string(out)))
+				}
+			} else {
+				cmdPart := exec.CommandContext(ctx, "parted", "-s", cleanDisk, "mklabel", "gpt", "mkpart", "primary", "ext4", "1MiB", "100%")
+				if out, err := cmdPart.CombinedOutput(); err != nil {
+					return nil, false, fmt.Errorf("partition disk with parted: %v (%s)", err, strings.TrimSpace(string(out)))
+				}
+			}
+
+			_ = exec.CommandContext(ctx, "partprobe", cleanDisk).Run()
+			select {
+			case <-ctx.Done():
+				return nil, false, errors.New("operation cancelled")
+			case <-time.After(500 * time.Millisecond):
+			}
+
+			targetDevice = cleanPartition
+			if _, err := os.Stat(cleanPartition); err != nil {
+				targetDevice = cleanDisk
 			}
 		}
 
-		_ = exec.CommandContext(ctx, "partprobe", cleanDisk).Run()
-		time.Sleep(500 * time.Millisecond)
-
-		// Fallback to disk itself if partition device was not created (e.g. virtual raw loops)
-		targetDevice = cleanPartition
-		if _, err := os.Stat(cleanPartition); err != nil {
-			targetDevice = cleanDisk
-		}
 		if req.Filesystem == "" {
 			req.Filesystem = "ext4"
 		}
 
-		// 3. Format filesystem. The catalog was already validated above
-		// (unknown IDs reset req.Filesystem to "" and defaulted to ext4
-		// just now), so the lookup here can only fail if the chosen
-		// filesystem's mkfs binary isn't installed on this host.
 		fs, ok := filesystemByID(req.Filesystem)
 		if !ok {
-			jsonErr(w, http.StatusBadRequest, "unsupported filesystem: "+req.Filesystem)
-			return
+			return nil, false, fmt.Errorf("unsupported filesystem: %s", req.Filesystem)
 		}
 		if _, err := exec.LookPath(fs.Bin); err != nil {
-			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("%s is not installed on this host (%s)", fs.Bin, fs.Label))
-			return
+			return nil, false, fmt.Errorf("%s is not installed on this host (%s)", fs.Bin, fs.Label)
 		}
 		mkfsArgs := append(append([]string{}, fs.Args...), targetDevice)
 		mkfsCmd := exec.CommandContext(ctx, fs.Bin, mkfsArgs...)
 		if out, err := mkfsCmd.CombinedOutput(); err != nil {
-			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("format filesystem %s: %v (%s)", req.Filesystem, err, strings.TrimSpace(string(out))))
-			return
+			return nil, false, fmt.Errorf("format filesystem %s: %v (%s)", req.Filesystem, err, strings.TrimSpace(string(out)))
 		}
 	}
 
-	// 4. Create mountpoint directory
 	if strings.Contains(req.MountPoint, "..") {
-		jsonErr(w, http.StatusBadRequest, "invalid mount point: traversal not allowed")
-		return
+		return nil, false, errors.New("invalid mount point: traversal not allowed")
 	}
 	if err := os.MkdirAll(req.MountPoint, 0755); err != nil {
-		jsonErr(w, http.StatusInternalServerError, "create mount point: "+err.Error())
-		return
+		return nil, false, fmt.Errorf("create mount point: %w", err)
 	}
 
-	// 5. Get UUID of the target device so the persistent unit is robust
-	// to device-name reordering (/dev/sdb vs /dev/sdc after a reboot).
 	uuidOut, _ := exec.CommandContext(ctx, "blkid", "-s", "UUID", "-o", "value", targetDevice).Output()
 	uuidStr := strings.TrimSpace(string(uuidOut))
 
@@ -649,20 +966,13 @@ func (h *Handler) InitHostDiskDirectory(w http.ResponseWriter, r *http.Request) 
 		req.Filesystem = "auto"
 	}
 
-	// 5b. Assemble the mount option string. The boot-resilience options
-	// are the whole point of a storage pool on a removable/secondary
-	// disk: the host MUST still boot when the disk is absent, slow or
-	// sick, and the filesystem MUST mount automatically once the device
-	// shows up. nofail covers the first, x-systemd.automount covers the
-	// second (lazy mount on first access) and x-systemd.device-timeout
-	// bounds how long boot waits for the device.
 	mountOpts := "defaults,noatime"
 	if req.NoFail == nil || *req.NoFail {
 		mountOpts = "defaults,noatime,nofail,x-systemd.device-timeout=10,x-systemd.default-timeout=10"
 	}
-	if req.Automount != nil && *req.Automount {
-		mountOpts += ",x-systemd.automount,x-systemd.idle-timeout=60"
-	}
+	// Automount behavior lives in the paired .automount unit below:
+	// x-systemd.* options are only honored by systemd-fstab-generator,
+	// so setting them on a hand-written .mount unit is dead weight.
 	if req.ReadOnly != nil && *req.ReadOnly {
 		mountOpts += ",ro"
 	}
@@ -674,97 +984,68 @@ func (h *Handler) InitHostDiskDirectory(w http.ResponseWriter, r *http.Request) 
 		mountOpts += "," + opt
 	}
 
-	// 6. Generate the systemd units for a persistent mount.
-	//
-	// A hand-written .mount unit does NOT get lazy-mount behaviour from
-	// the x-systemd.automount option alone — that expansion only happens
-	// for /etc/fstab entries. To get "boot even if the disk is absent,
-	// then mount when it appears" we must write BOTH:
-	//   .mount     — defines the filesystem to mount.
-	//   .automount — the lazy trigger systemd activates at boot; it
-	//                waits for the device and mounts on first access.
-	// The .automount unit is what we enable/start; systemd then pulls in
-	// the .mount on demand.
 	doAutomount := req.Automount == nil || *req.Automount
 
 	unitNameOut, err := exec.CommandContext(ctx, "systemd-escape", "--path", "--suffix=mount", req.MountPoint).Output()
-	if err == nil && len(unitNameOut) > 0 {
-		unitName := strings.TrimSpace(string(unitNameOut))
-		automountName := strings.TrimSuffix(unitName, ".mount") + ".automount"
+	if err != nil {
+		return nil, false, fmt.Errorf("build mount unit name: %w", err)
+	}
+	unitName := strings.TrimSpace(string(unitNameOut))
+	if unitName == "" {
+		return nil, false, fmt.Errorf("build mount unit name for %s: empty output", req.MountPoint)
+	}
+	automountName := strings.TrimSuffix(unitName, ".mount") + ".automount"
 
-		// The automount MUST survive a failed mount. When the lazy trigger
-		// fires while the disk is detached, the .mount attempt fails and
-		// systemd otherwise tears the automount down for good ("hangup on
-		// autofs pipe"). Restart=on-failure + an unlimited start rate keep
-		// the trigger re-arming so the filesystem mounts the moment the
-		// device reappears, with no reboot and no manual action.
-		unitContent := fmt.Sprintf(`[Unit]
-Description=WebKVM Mount for %s (%s)
-After=local-fs.target
-DefaultDependencies=no
-StartLimitIntervalSec=0
+	unitContent := renderHostMountUnit(req.VolumeName, deviceToMount, req.MountPoint, req.Filesystem, mountOpts)
 
-[Mount]
-What=%s
-Where=%s
-Type=%s
-Options=%s
+	unitPath := filepath.Join("/etc/systemd/system", unitName)
+	if err := os.WriteFile(unitPath, []byte(unitContent), 0644); err != nil {
+		return nil, false, fmt.Errorf("write mount unit %s: %w", unitPath, err)
+	}
 
-[Install]
-WantedBy=local-fs.target
-`, req.VolumeName, req.MountPoint, deviceToMount, req.MountPoint, req.Filesystem, mountOpts)
-
-		unitPath := filepath.Join("/etc/systemd/system", unitName)
-		_ = os.WriteFile(unitPath, []byte(unitContent), 0644)
-
-		automountPath := filepath.Join("/etc/systemd/system", automountName)
-		if doAutomount {
-			automountContent := fmt.Sprintf(`[Unit]
-Description=WebKVM Automount for %s (%s)
-After=local-fs.target
-StartLimitIntervalSec=0
-
-[Automount]
-Where=%s
-TimeoutIdleSec=0
-
-[Install]
-WantedBy=local-fs.target
-`, req.VolumeName, req.MountPoint, req.MountPoint)
-			_ = os.WriteFile(automountPath, []byte(automountContent), 0644)
-		} else {
-			// Remove any stale automount unit from a previous setup.
-			_ = os.Remove(automountPath)
+	automountPath := filepath.Join("/etc/systemd/system", automountName)
+	if doAutomount {
+		automountContent := renderHostAutomountUnit(req.VolumeName, req.MountPoint)
+		if err := os.WriteFile(automountPath, []byte(automountContent), 0644); err != nil {
+			return nil, false, fmt.Errorf("write automount unit %s: %w", automountPath, err)
 		}
+	} else if err := os.Remove(automountPath); err != nil && !os.IsNotExist(err) {
+		return nil, false, fmt.Errorf("remove stale automount unit %s: %w", automountPath, err)
+	}
 
-		_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
+	if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
+		return nil, false, fmt.Errorf("systemctl daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
 
-		if doAutomount {
-			// Enable + start the automount unit. Starting it never blocks
-			// on the device, so a missing disk cannot stall boot; the
-			// filesystem mounts the first time /mnt/... is accessed.
-			_ = exec.CommandContext(ctx, "systemctl", "enable", automountName).Run()
-			_, _ = exec.CommandContext(ctx, "systemctl", "start", automountName).CombinedOutput()
-			// Trigger an immediate mount if the device is present.
-			_, _ = exec.CommandContext(ctx, "ls", req.MountPoint).CombinedOutput()
-		} else {
-			// No automount: enable (not --now) so a currently-absent
-			// device still sets up for the next boot; start best-effort.
-			_ = exec.CommandContext(ctx, "systemctl", "enable", unitName).Run()
-			_, _ = exec.CommandContext(ctx, "systemctl", "start", unitName).CombinedOutput()
+	if doAutomount {
+		if out, err := exec.CommandContext(ctx, "systemctl", "enable", automountName).CombinedOutput(); err != nil {
+			return nil, false, fmt.Errorf("enable automount %s: %v (%s)", automountName, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := exec.CommandContext(ctx, "systemctl", "start", automountName).CombinedOutput(); err != nil {
+			return nil, false, fmt.Errorf("start automount %s: %v (%s)", automountName, err, strings.TrimSpace(string(out)))
+		}
+		_, _ = exec.CommandContext(ctx, "ls", req.MountPoint).CombinedOutput()
+	} else {
+		if out, err := exec.CommandContext(ctx, "systemctl", "enable", unitName).CombinedOutput(); err != nil {
+			return nil, false, fmt.Errorf("enable mount %s: %v (%s)", unitName, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := exec.CommandContext(ctx, "systemctl", "start", unitName).CombinedOutput(); err != nil {
+			return nil, false, fmt.Errorf("start mount %s: %v (%s)", unitName, err, strings.TrimSpace(string(out)))
 		}
 	}
 
-	// Direct mount fallback if not mounted yet (device present but the
-	// unit needed a nudge, e.g. fstype=auto resolution).
+	var mountErr error
 	if !isMountpoint(req.MountPoint) {
-		_ = exec.CommandContext(ctx, "mount", targetDevice, req.MountPoint).Run()
+		if out, err := exec.CommandContext(ctx, "mount", targetDevice, req.MountPoint).CombinedOutput(); err != nil {
+			mountErr = fmt.Errorf("mount %s at %s: %v (%s)", targetDevice, req.MountPoint, err, strings.TrimSpace(string(out)))
+		}
 	}
 
-	// Verify the mount. With nofail the device may legitimately be
-	// absent right now; in that case we still succeed (the unit is armed
-	// for the next boot) but report the deferred state instead of
-	// failing the whole operation.
+	targetDevice = filepath.Clean(targetDevice)
+	if !safeDiskPathRE.MatchString(targetDevice) {
+		return nil, false, fmt.Errorf("invalid target device path: %s", targetDevice)
+	}
+
 	mounted := isMountpoint(req.MountPoint)
 	mountDeferred := false
 	if !mounted {
@@ -773,16 +1054,12 @@ WantedBy=local-fs.target
 		}
 	}
 	if !mounted && !mountDeferred {
-		jsonErr(w, http.StatusInternalServerError,
-			fmt.Sprintf("device %s could not be mounted at %s", targetDevice, req.MountPoint))
-		return
+		if mountErr != nil {
+			return nil, false, mountErr
+		}
+		return nil, false, fmt.Errorf("device %s could not be mounted at %s", targetDevice, req.MountPoint)
 	}
 
-	// 6b. Create the standard Proxmox-style subfolder tree. Only the
-	// known folder names are honored (allowedSubfolder, backed by the
-	// same subfolderNature map that decides which pool each folder
-	// gets) so a caller can't turn this into an arbitrary
-	// path-creation primitive.
 	createdSubfolders := []string{}
 	seen := map[string]bool{}
 	for _, raw := range req.Subfolders {
@@ -805,78 +1082,54 @@ WantedBy=local-fs.target
 		default:
 			continue
 		}
-		seen[safeSub] = true
 		subPath := filepath.Join(req.MountPoint, safeSub)
-		if strings.Contains(subPath, "..") {
-			continue
-		}
 		if rel, rerr := filepath.Rel(req.MountPoint, subPath); rerr != nil || strings.HasPrefix(rel, "..") || rel == ".." {
 			continue
 		}
-		if err := os.MkdirAll(subPath, 0755); err != nil {
-			continue
+		if err := os.MkdirAll(subPath, 0755); err == nil {
+			createdSubfolders = append(createdSubfolders, safeSub)
+			seen[sub] = true
 		}
-		createdSubfolders = append(createdSubfolders, subPath)
 	}
 
-	// 6c. Optionally register the backups/ subfolder as a local backup target.
-	if req.RegisterBackupTarget && h.backupStore != nil {
+	if req.RegisterBackupTarget {
+		if h.backupStore == nil {
+			return nil, false, errors.New("backup store is not available")
+		}
 		backupPath := filepath.Join(req.MountPoint, "backups")
-		if rel, rerr := filepath.Rel(req.MountPoint, backupPath); rerr == nil && !strings.HasPrefix(rel, "..") && rel != ".." {
-			if err := os.MkdirAll(backupPath, 0755); err == nil {
-				if !seen["backups"] {
-					createdSubfolders = append(createdSubfolders, backupPath)
-				}
-				_, _ = h.backupStore.CreateTargetOpts(
-					req.VolumeName+"-backups", backupPath,
-					backupstore.TargetLocal, "all", nil, backupstore.TargetOptions{},
-				)
-			}
+		rel, rerr := filepath.Rel(req.MountPoint, backupPath)
+		if rerr != nil || strings.HasPrefix(rel, "..") || rel == ".." {
+			return nil, false, fmt.Errorf("backup path escapes mount point: %s", backupPath)
+		}
+		if err := os.MkdirAll(backupPath, 0755); err != nil {
+			return nil, false, fmt.Errorf("create backup directory %s: %w", backupPath, err)
+		}
+		if !seen["backups"] {
+			createdSubfolders = append(createdSubfolders, backupPath)
+		}
+		if _, err := h.backupStore.CreateTargetOpts(
+			req.VolumeName+"-backups", backupPath,
+			backupstore.TargetLocal, "all", nil, backupstore.TargetOptions{},
+		); err != nil {
+			return nil, false, fmt.Errorf("register backup target: %w", err)
 		}
 	}
 
-	// 7. Register one independent storage pool per subfolder that
-	// carries a nature (discos -> <name>-vdi in libvirt, isos ->
-	// <name>-isos in libvirt, contenedores -> <name>-containers in
-	// Incus, backups -> <name>-backups, plantillas ->
-	// <name>-plantillas). Never a unified pool: each purpose lives
-	// in its own pool rooted at its own subfolder. Every row stays
-	// best-effort, as before: the disk is already formatted and
-	// mounted, and a failed registration must not fail the whole
-	// init — the per-pool Status reports what happened.
 	poolResults := []PoolResult{}
 	if req.CreatePool {
 		poolResults = h.createPoolsForSubfolders(ctx, req.VolumeName, req.MountPoint, req.Subfolders, req.PoolPurpose)
 	}
 
-	h.audit.Log(auditFor(r, "host.disk_init_directory", req.DiskPath, map[string]any{
-		"mode":            req.Mode,
-		"mount_point":     req.MountPoint,
-		"device":          targetDevice,
-		"filesystem":      req.Filesystem,
-		"volume_name":     req.VolumeName,
-		"mount_options":   mountOpts,
-		"mounted":         mounted,
-		"mount_deferred":  mountDeferred,
-		"create_pool":     req.CreatePool,
-		"pools":           poolResults,
-		"subfolders":      createdSubfolders,
-		"register_backup": req.RegisterBackupTarget,
-	}))
-
-	jsonResp(w, http.StatusOK, map[string]any{
-		"status":         "initialized",
-		"mode":           req.Mode,
-		"disk":           req.DiskPath,
-		"device":         targetDevice,
-		"mount_point":    req.MountPoint,
-		"filesystem":     req.Filesystem,
-		"mount_options":  mountOpts,
-		"mounted":        mounted,
-		"mount_deferred": mountDeferred,
-		"pools":          poolResults,
-		"subfolders":     createdSubfolders,
-	})
+	return &initHostDiskOutput{
+		TargetDevice:  targetDevice,
+		MountPoint:    req.MountPoint,
+		Filesystem:    req.Filesystem,
+		MountOptions:  mountOpts,
+		Mounted:       mounted,
+		MountDeferred: mountDeferred,
+		Pools:         poolResults,
+		Subfolders:    createdSubfolders,
+	}, false, nil
 }
 
 // findExistingFilesystem locates a usable filesystem on diskPath (or an
@@ -1100,13 +1353,9 @@ func (h *Handler) assertNotSystemDisk(ctx context.Context, diskPath string) erro
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return fmt.Errorf("%w: could not parse lsblk output, cannot verify disk is not the system disk: %v", errDiskProbeUnavailable, err)
 	}
-	isSystemMount := func(m string) bool {
-		return m == "/" || m == "/boot" || strings.HasPrefix(m, "/boot/") || m == "/etc"
-	}
 
-	// Recursive walk (upstream v0.1.10): LVM/LUKS layering nests system
-	// mounts deeper than two levels; a two-level scan let a rootfs on an
-	// LV slip through and be wiped.
+	isSystemMount := isProtectedSystemMount
+
 	var checkTree func(devs []lsblkDevice) error
 	checkTree = func(devs []lsblkDevice) error {
 		for _, dev := range devs {
@@ -1125,6 +1374,137 @@ func (h *Handler) assertNotSystemDisk(ctx context.Context, diskPath string) erro
 	}
 
 	return checkTree(raw.Blockdevices)
+}
+
+func (h *Handler) unmountDeviceAndChildren(ctx context.Context, devPath string) ([]string, error) {
+	if err := h.assertNotSystemDisk(ctx, devPath); err != nil {
+		return nil, err
+	}
+	mounts, err := h.mountedPaths(ctx, devPath)
+	if err != nil {
+		return nil, err
+	}
+	var unmounted []string
+	for _, m := range mounts {
+		if m == "" || isProtectedSystemMount(m) || m == "/sys" || m == "/proc" || m == "/dev" {
+			return nil, fmt.Errorf("refusing to unmount system mount point %s", m)
+		}
+		unitNameOut, _ := exec.CommandContext(ctx, "systemd-escape", "--path", "--suffix=mount", m).Output()
+		unitName := strings.TrimSpace(string(unitNameOut))
+		if unitName != "" {
+			automountName := strings.TrimSuffix(unitName, ".mount") + ".automount"
+			_ = exec.CommandContext(ctx, "systemctl", "stop", automountName).Run()
+			_ = exec.CommandContext(ctx, "systemctl", "disable", automountName).Run()
+			_ = exec.CommandContext(ctx, "systemctl", "stop", unitName).Run()
+			_ = exec.CommandContext(ctx, "systemctl", "disable", unitName).Run()
+			_ = os.Remove(filepath.Join("/etc/systemd/system", automountName))
+			_ = os.Remove(filepath.Join("/etc/systemd/system", unitName))
+			_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
+		}
+		if out, uerr := exec.CommandContext(ctx, "umount", "-f", m).CombinedOutput(); uerr != nil {
+			errStr := strings.ToLower(string(out))
+			if strings.Contains(errStr, "not mounted") || strings.Contains(errStr, "no mount point specified") {
+				unmounted = append(unmounted, m)
+				continue
+			}
+			if _, lerr := exec.CommandContext(ctx, "umount", "-l", m).CombinedOutput(); lerr != nil {
+				lerrStr := strings.ToLower(string(out))
+				if !strings.Contains(lerrStr, "not mounted") {
+					return unmounted, fmt.Errorf("failed to unmount %s: %s (%v)", m, strings.TrimSpace(string(out)), uerr)
+				}
+			}
+		}
+		unmounted = append(unmounted, m)
+	}
+	return unmounted, nil
+}
+
+// UnmountHostDisk unmounts a host disk, partition, or mount point.
+// Restricted to administrators.
+
+// isProtectedSystemMount refuses unmounting anything the host needs to keep
+// running. /var holds WebKVM state, pools and containers; /usr and /root
+// are just as fatal.
+func isProtectedSystemMount(m string) bool {
+	clean := filepath.Clean(m)
+	if !filepath.IsAbs(clean) {
+		return false
+	}
+	for _, p := range []string{"/", "/boot", "/etc", "/sys", "/proc", "/dev", "/usr", "/var", "/root"} {
+		if clean == p || strings.HasPrefix(clean, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) UnmountHostDisk(w http.ResponseWriter, r *http.Request) {
+	var req models.UnmountHostDiskRequest
+	if err := decodeBody(r, &req); err != nil {
+		jsonErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	targetPath := strings.TrimSpace(req.Path)
+	mountPoint := strings.TrimSpace(req.MountPoint)
+	if targetPath == "" && mountPoint == "" {
+		jsonErr(w, http.StatusBadRequest, "path or mount_point is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	var unmounted []string
+	if targetPath != "" {
+		res, err := h.unmountDeviceAndChildren(ctx, targetPath)
+		if err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		unmounted = append(unmounted, res...)
+	}
+	if mountPoint != "" {
+		if isProtectedSystemMount(mountPoint) {
+			jsonErr(w, http.StatusForbidden, "refusing to unmount system mount point "+mountPoint)
+			return
+		}
+		unitNameOut, _ := exec.CommandContext(ctx, "systemd-escape", "--path", "--suffix=mount", mountPoint).Output()
+		unitName := strings.TrimSpace(string(unitNameOut))
+		if unitName != "" {
+			automountName := strings.TrimSuffix(unitName, ".mount") + ".automount"
+			_ = exec.CommandContext(ctx, "systemctl", "stop", automountName).Run()
+			_ = exec.CommandContext(ctx, "systemctl", "disable", automountName).Run()
+			_ = exec.CommandContext(ctx, "systemctl", "stop", unitName).Run()
+			_ = exec.CommandContext(ctx, "systemctl", "disable", unitName).Run()
+			_ = os.Remove(filepath.Join("/etc/systemd/system", automountName))
+			_ = os.Remove(filepath.Join("/etc/systemd/system", unitName))
+			_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
+		}
+		if out, uerr := exec.CommandContext(ctx, "umount", "-f", mountPoint).CombinedOutput(); uerr != nil {
+			errStr := strings.ToLower(string(out))
+			if !strings.Contains(errStr, "not mounted") && !strings.Contains(errStr, "no mount point specified") {
+				if _, lerr := exec.CommandContext(ctx, "umount", "-l", mountPoint).CombinedOutput(); lerr != nil {
+					lerrStr := strings.ToLower(string(out))
+					if !strings.Contains(lerrStr, "not mounted") {
+						jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to unmount %s: %s (%v)", mountPoint, strings.TrimSpace(string(out)), uerr))
+						return
+					}
+				}
+			}
+		}
+		unmounted = append(unmounted, mountPoint)
+	}
+
+	h.audit.Log(auditFor(r, "host.disk_unmount", targetPath, map[string]any{
+		"path":        targetPath,
+		"mount_point": mountPoint,
+		"unmounted":   unmounted,
+	}))
+
+	jsonResp(w, http.StatusOK, map[string]any{
+		"status":    "unmounted",
+		"unmounted": unmounted,
+	})
 }
 
 func parseSize(v any) int64 {
@@ -1264,9 +1644,13 @@ func (h *Handler) CreateHostZPool(w http.ResponseWriter, r *http.Request) {
 			diskGuardErr(w, err)
 			return
 		}
-		if err := h.assertDiskNotMounted(r.Context(), dev); err != nil {
-			diskGuardErr(w, err)
-			return
+		if req.AutoUnmount {
+			_, _ = h.unmountDeviceAndChildren(r.Context(), dev)
+		} else {
+			if err := h.assertDiskNotMounted(r.Context(), dev); err != nil {
+				diskGuardErr(w, err)
+				return
+			}
 		}
 	}
 
@@ -1278,7 +1662,7 @@ func (h *Handler) CreateHostZPool(w http.ResponseWriter, r *http.Request) {
 		_ = exec.CommandContext(ctx, "wipefs", "-a", "-f", dev).Run()
 	}
 
-	if err := zvol.CreatePool(ctx, req.Name, req.Topology, req.Devices); err != nil {
+	if err := zvol.CreatePoolOpts(ctx, req.Name, req.Topology, req.Devices, req.Ashift, req.Compression, req.MountPoint); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1357,6 +1741,19 @@ func (h *Handler) CreateHostRAID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Format || req.Filesystem != "" {
+		if req.VolumeName != "" && !safeDiskNameRE.MatchString(req.VolumeName) {
+			jsonErr(w, http.StatusBadRequest, "invalid volume name")
+			return
+		}
+		if req.MountPoint != "" {
+			if err := validateMountPoint(req.MountPoint); err != nil {
+				jsonErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+	}
+
 	if len(req.Devices) == 0 {
 		jsonErr(w, http.StatusBadRequest, "at least two devices are required for RAID")
 		return
@@ -1372,9 +1769,13 @@ func (h *Handler) CreateHostRAID(w http.ResponseWriter, r *http.Request) {
 			diskGuardErr(w, err)
 			return
 		}
-		if err := h.assertDiskNotMounted(r.Context(), dev); err != nil {
-			diskGuardErr(w, err)
-			return
+		if req.AutoUnmount {
+			_, _ = h.unmountDeviceAndChildren(r.Context(), dev)
+		} else {
+			if err := h.assertDiskNotMounted(r.Context(), dev); err != nil {
+				diskGuardErr(w, err)
+				return
+			}
 		}
 	}
 
@@ -1397,12 +1798,55 @@ func (h *Handler) CreateHostRAID(w http.ResponseWriter, r *http.Request) {
 		"devices": req.Devices,
 	}))
 
-	jsonResp(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"status":  "created",
 		"device":  mdDev,
 		"level":   req.Level,
 		"devices": req.Devices,
-	})
+	}
+
+	if req.Format || req.Filesystem != "" {
+		volName := req.VolumeName
+		if volName == "" {
+			cleanName := strings.ReplaceAll(strings.TrimPrefix(mdDev, "/dev/"), "-", "")
+			volName = "raid-" + cleanName
+		}
+		mountPt := req.MountPoint
+		if mountPt == "" {
+			mountPt = "/mnt/" + volName
+		}
+		fsType := req.Filesystem
+		if fsType == "" {
+			fsType = "ext4"
+		}
+		initReq := models.InitHostDiskRequest{
+			DiskPath:    mdDev,
+			VolumeName:  volName,
+			MountPoint:  mountPt,
+			Filesystem:  fsType,
+			CreatePool:  req.CreatePool,
+			Subfolders:  req.Subfolders,
+			PoolPurpose: req.PoolPurpose,
+			Mode:        "format",
+		}
+		initOut, _, err := h.executeInitHostDisk(ctx, initReq)
+		if err != nil {
+			resp["format_error"] = err.Error()
+		} else {
+			resp["formatted"] = true
+			resp["mount_point"] = initOut.MountPoint
+			resp["filesystem"] = initOut.Filesystem
+			resp["pools"] = initOut.Pools
+			resp["subfolders"] = initOut.Subfolders
+			h.audit.Log(auditFor(r, "host.raid_format", mdDev, map[string]any{
+				"mount_point": initOut.MountPoint,
+				"filesystem":  initOut.Filesystem,
+				"pools":       initOut.Pools,
+			}))
+		}
+	}
+
+	jsonResp(w, http.StatusCreated, resp)
 }
 
 // ScrubHostZPool triggers a scrub (start or stop) on a ZFS pool.
@@ -1450,6 +1894,9 @@ func (h *Handler) ScrubHostZPool(w http.ResponseWriter, r *http.Request) {
 // Restricted to administrators.
 func (h *Handler) SyncHostRAID(w http.ResponseWriter, r *http.Request) {
 	device := chi.URLParam(r, "device")
+	device = strings.TrimPrefix(device, "/")
+	device = strings.TrimPrefix(device, "dev/")
+	device = "/dev/" + device
 	var req struct {
 		Action string `json:"action"` // "check", "repair", "idle"
 	}
@@ -1481,12 +1928,123 @@ func (h *Handler) SyncHostRAID(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ListHostRAID returns all active software RAID arrays discovered directly via kernel sysfs.
+// Restricted to administrators.
+func (h *Handler) ListHostRAID(w http.ResponseWriter, r *http.Request) {
+	arrays, err := mdraid.List()
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, "failed to query software RAID: "+err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	mountTable := diskstate.New().Resolve(ctx)
+
+	for i := range arrays {
+		dev := arrays[i].Device
+		ms := mountTable.ForDisk(dev, nil)
+		arrays[i].MountPoints = ms.MountPoints
+		arrays[i].Mounted = len(ms.MountPoints) > 0 || ms.Status() == diskstate.StatusActive
+
+		if out, err := exec.CommandContext(ctx, "blkid", "-s", "TYPE", "-o", "value", dev).Output(); err == nil {
+			arrays[i].FSType = strings.TrimSpace(string(out))
+		}
+	}
+
+	jsonResp(w, http.StatusOK, arrays)
+}
+
+// StopHostRAID stops and unregisters an MD RAID array, or permanently destroys it when destroy=true.
+// Restricted to administrators.
+func (h *Handler) StopHostRAID(w http.ResponseWriter, r *http.Request) {
+	device := chi.URLParam(r, "device")
+	device = strings.TrimPrefix(device, "/")
+	device = strings.TrimPrefix(device, "dev/")
+	device = "/dev/" + device
+
+	destroy := r.URL.Query().Get("destroy") == "true" || r.URL.Query().Get("force") == "true"
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	if destroy {
+		_, _ = h.unmountDeviceAndChildren(ctx, device)
+		members, err := mdraid.Destroy(ctx, device, true)
+		if err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		h.audit.Log(auditFor(r, "host.raid_destroy", device, map[string]any{"members": members}))
+		jsonResp(w, http.StatusOK, map[string]any{
+			"status":  "destroyed",
+			"device":  device,
+			"members": members,
+		})
+		return
+	}
+
+	if err := h.assertDiskNotMounted(ctx, device); err != nil {
+		diskGuardErr(w, err)
+		return
+	}
+
+	if err := mdraid.Stop(ctx, device); err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	h.audit.Log(auditFor(r, "host.raid_stop", device, nil))
+	jsonResp(w, http.StatusOK, map[string]string{
+		"status": "stopped",
+		"device": device,
+	})
+}
+
+// DestroyHostZPool permanently destroys a ZFS pool and cleans disk labels.
+// Restricted to administrators.
+func (h *Handler) DestroyHostZPool(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	name = strings.TrimSpace(name)
+	if err := zvol.ValidPoolName(name); err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	wipe := r.URL.Query().Get("wipe") != "false"
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	if err := zvol.DestroyPool(ctx, name, wipe); err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	h.audit.Log(auditFor(r, "host.zpool_destroy", name, map[string]any{"wipe": wipe}))
+	jsonResp(w, http.StatusOK, map[string]string{
+		"status": "destroyed",
+		"name":   name,
+	})
+}
+
 // ProbeHostDiskSMART triggers a fresh SMART query for a specific disk.
 // Restricted to administrators.
 func (h *Handler) ProbeHostDiskSMART(w http.ResponseWriter, r *http.Request) {
 	diskPath := r.URL.Query().Get("path")
 	if diskPath == "" {
 		jsonErr(w, http.StatusBadRequest, "path query parameter is required")
+		return
+	}
+
+	if strings.HasPrefix(diskPath, "/dev/md") {
+		jsonResp(w, http.StatusOK, map[string]any{
+			"device":    diskPath,
+			"available": false,
+			"status":    "NOT_SUPPORTED",
+			"message":   "S.M.A.R.T. telemetry is not applicable to software RAID arrays",
+		})
 		return
 	}
 
@@ -1522,6 +2080,11 @@ func (h *Handler) RunHostDiskSelfTest(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeBody(r, &req); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if strings.HasPrefix(req.DiskPath, "/dev/md") {
+		jsonErr(w, http.StatusBadRequest, "S.M.A.R.T. self-test is not applicable to software RAID arrays")
 		return
 	}
 

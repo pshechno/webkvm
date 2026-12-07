@@ -1,88 +1,609 @@
 package api
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"webkvm/internal/audit"
 	"webkvm/internal/cloudinit"
 	"webkvm/internal/compute"
-	"webkvm/internal/config"
-	"webkvm/internal/diskprobe"
 	"webkvm/internal/firewall"
+	"webkvm/internal/ha"
+	"webkvm/internal/libvirt"
 	"webkvm/internal/models"
-	"webkvm/internal/safego"
+	"webkvm/internal/nodes"
 	"webkvm/internal/vmsched"
-	"webkvm/internal/vzdump"
-	"webkvm/internal/zvol"
-
-	"github.com/go-chi/chi/v5"
 )
 
 func (h *Handler) ListVMs(w http.ResponseWriter, r *http.Request) {
 	vms, err := h.compute.ListDomains()
 	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
+		// A degraded local libvirt must not hide the remote nodes: keep
+		// going when there is at least one enabled remote node to list.
+		if !h.hasEnabledRemoteNode() {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		slog.Warn("list_vms_local_failed", "err", err)
+		vms = nil
+	}
+	// Federation: aggregate domains from every enabled remote node so a
+	// single dashboard sees the whole cluster (vm.node labels the source).
+	_, role, _ := audit.FromRequest(r)
+	// ?scope=local answers with this server's instances only, at once; the
+	// UI renders them and merges the full (federated) list when it arrives.
+	if r.URL.Query().Get("scope") != "local" {
+		vms = h.federateVMsContext(r.Context(), vms, role)
 	}
 	// ACL & visibility for non-admins (ownership, allowed groups, allowed tags).
 	vms = h.filterVMsByACL(r, vms)
+	if h.clusterHAEnabled() {
+		applyPacemakerManagementGroup(r.Context(), vms, h.cpGroup())
+	}
+	// Local instances carry the machine's real hostname, not the name that
+	// the shared nodes.json happened to persist before a failover.
+	localName := localNodeName()
+	for i := range vms {
+		if vms[i].Node == "" {
+			vms[i].Node = localName
+		}
+	}
+	h.applyManaged(vms)
+	if vms == nil {
+		vms = []models.VM{} // an empty cluster is [], never JSON null
+	}
 	jsonResp(w, http.StatusOK, vms)
 }
 
-// humanizeStartError takes the raw libvirt error returned by
-// StartDomain and turns it into something an operator can act on.
-// The default virError(Code=..., Domain=..., Message=...) blob is
-// technically complete but hostile to read, especially the "Cannot
-// access storage file" case which is the most common failure mode
-// after a fresh import (a CDROM ISO is missing on the destination).
-func humanizeStartError(err error) string {
-	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "Cannot access storage file"):
-		// Pull the path out of the libvirt error blob so we can
-		// show a clean "ISO is missing" / "disk is missing" hint.
-		if i := strings.Index(msg, "'/"); i >= 0 {
-			if j := strings.Index(msg[i+1:], "'"); j >= 0 {
-				path := msg[i+1 : i+1+j]
-				_, statErr := os.Stat(path)
-				if os.IsNotExist(statErr) {
-					return fmt.Sprintf("Cannot start VM: storage file does not exist on this host: %s. Upload the ISO via the Storage page and attach it, or remove the disk/CDROM device from the VM configuration.", path)
-				}
-				return fmt.Sprintf("Cannot start VM: storage file is not readable: %s. Check file permissions and that the libvirt process can access it.", path)
+func (h *Handler) hasEnabledRemoteNode() bool {
+	if h.nodes == nil {
+		return false
+	}
+	for _, n := range h.nodes.List() {
+		if !n.IsLocal() && n.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// applyManaged stamps the persisted "managed" flag (default true) on listings.
+func (h *Handler) applyManaged(vms []models.VM) {
+	ws := h.workloadStore()
+	state := ws.all()
+	for i := range vms {
+		node := vms[i].NodeID
+		if node == "" {
+			node = vms[i].Node
+		}
+		mg := true
+		if st, ok := state[workloadKey(node, vms[i].Hypervisor, vms[i].ID)]; ok {
+			mg = st.Managed
+		}
+		vms[i].Managed = &mg
+	}
+}
+
+// Bounds for cluster federation. Variables so tests can shorten them.
+var (
+	// federationNodeTimeout bounds one remote node (connect + list).
+	federationNodeTimeout = 8 * time.Second
+	// federationDeadline caps the whole fan-out; slower nodes are skipped.
+	federationDeadline = 10 * time.Second
+	// federationBackoff keeps a node that just failed out of the next
+	// requests, so a dead node does not cost its timeout on every call.
+	federationBackoff = 15 * time.Second
+
+	// listRemoteDomains is a test seam; nil means "list through the Pool".
+	listRemoteDomains func(context.Context, string) ([]models.VM, error)
+	// federationStaleTTL is how long a node's last good listing is served,
+	// marked stale, while the node does not answer.
+	federationStaleTTL = 60 * time.Second
+	// federationFreshTTL: a node listed this recently is answered from its
+	// last listing instead of being asked again (8.29: two chained GET
+	// /api/vms of ~6 s each after a create). Any mutating request routed to
+	// a node, and any create, drops this shortcut (invalidateFreshListings).
+	federationFreshTTL = 3 * time.Second
+)
+
+type staleListing struct {
+	vms []models.VM
+	at  time.Time
+	// fresh is cleared by invalidateFreshListings; the listing then only
+	// serves as the stale fallback.
+	fresh bool
+}
+
+// freshFor returns the node's last listing when it is younger than
+// federationFreshTTL and nothing changed since through this server.
+func freshFor(id string) ([]models.VM, bool) {
+	staleMu.Lock()
+	defer staleMu.Unlock()
+	l, ok := staleListings[id]
+	if !ok || !l.fresh || time.Since(l.at) >= federationFreshTTL {
+		return nil, false
+	}
+	return append([]models.VM(nil), l.vms...), true
+}
+
+// invalidateFreshListings drops the fresh shortcut of the given nodes (all
+// when none is given), keeping the listings as stale fallbacks.
+func invalidateFreshListings(ids ...string) {
+	staleMu.Lock()
+	defer staleMu.Unlock()
+	if len(ids) == 0 {
+		for k, l := range staleListings {
+			l.fresh = false
+			staleListings[k] = l
+		}
+		return
+	}
+	for _, id := range ids {
+		if l, ok := staleListings[id]; ok {
+			l.fresh = false
+			staleListings[id] = l
+		}
+	}
+}
+
+// isMutating: any request that may change what a VM listing shows.
+func isMutating(r *http.Request) bool {
+	return r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+}
+
+var (
+	staleMu       sync.Mutex
+	staleListings = map[string]staleListing{}
+)
+
+func rememberListing(id string, vms []models.VM) {
+	staleMu.Lock()
+	defer staleMu.Unlock()
+	staleListings[id] = staleListing{vms: append([]models.VM(nil), vms...), at: time.Now(), fresh: true}
+}
+
+// staleFor returns the last good listing of a node (marked stale) while it is
+// younger than federationStaleTTL.
+func staleFor(id string) []models.VM {
+	staleMu.Lock()
+	defer staleMu.Unlock()
+	l, ok := staleListings[id]
+	if !ok || time.Since(l.at) > federationStaleTTL {
+		return nil
+	}
+	out := append([]models.VM(nil), l.vms...)
+	for i := range out {
+		out[i].Stale = true
+	}
+	return out
+}
+
+// nodeBreakerOpen reports whether a node should be skipped because it just
+// failed: the Pool's status when wired, the legacy map otherwise.
+func (h *Handler) nodeBreakerOpen(n nodes.Node) bool {
+	if h.libvirtPool != nil && n.Driver() != nodes.BackendIncus {
+		return h.libvirtPool.Status(n.ID).State == libvirt.PoolStateFailing
+	}
+	return federationRecentlyFailed(n.ID)
+}
+
+var (
+	federationFailMu sync.Mutex
+	federationFailed = map[string]time.Time{}
+)
+
+func federationRecentlyFailed(id string) bool {
+	federationFailMu.Lock()
+	defer federationFailMu.Unlock()
+	at, ok := federationFailed[id]
+	if ok && time.Since(at) >= federationBackoff {
+		delete(federationFailed, id)
+		return false
+	}
+	return ok
+}
+
+func federationNoteResult(id string, failed bool) {
+	federationFailMu.Lock()
+	defer federationFailMu.Unlock()
+	if failed {
+		federationFailed[id] = time.Now()
+	} else {
+		delete(federationFailed, id)
+	}
+}
+
+// federateVMs appends the domains of each enabled remote node to the local
+// list, tagging them with their node name. See federateVMsContext.
+func (h *Handler) federateVMs(vms []models.VM, role string) []models.VM {
+	return h.federateVMsContext(context.Background(), vms, role)
+}
+
+// federateVMsContext queries every enabled remote node IN PARALLEL, each
+// bounded by federationNodeTimeout and all by federationDeadline (and the
+// request context). Best-effort: a node that is slow, down or unreachable is
+// logged, marked unreachable in the registry and skipped, so one dead node
+// never hides the fleet nor blocks the response. Results keep node order.
+func (h *Handler) federateVMsContext(ctx context.Context, vms []models.VM, role string) []models.VM {
+	if h.nodes == nil {
+		return vms
+	}
+	var targets []nodes.Node
+	for _, n := range h.nodes.List() {
+		// is_self: this machine registered again as a remote; its domains
+		// are already in the local list.
+		if n.IsLocal() || n.IsSelf || !n.Enabled {
+			continue
+		}
+		if n.Driver() == nodes.BackendIncus && role != models.RoleAdmin {
+			continue
+		}
+		if n.Driver() == nodes.BackendLibvirt && !libvirtURIUsable(n.URI) {
+			slog.Warn("federate_skipped_unsafe_uri", "node", n.Name)
+			continue
+		}
+		if cached, ok := freshFor(n.ID); ok {
+			for _, v := range cached {
+				v.Node, v.NodeID = n.Name, n.ID
+				vms = append(vms, v)
+			}
+			continue
+		}
+		if h.nodeBreakerOpen(n) {
+			// Skipped, but its last listing is still shown (stale).
+			for _, v := range staleFor(n.ID) {
+				v.Node, v.NodeID = n.Name, n.ID
+				vms = append(vms, v)
+			}
+			continue
+		}
+		targets = append(targets, n)
+	}
+	if len(targets) == 0 {
+		return vms
+	}
+	ctx, cancel := context.WithTimeout(ctx, federationDeadline)
+	defer cancel()
+
+	type result struct {
+		vms []models.VM
+		err error
+	}
+	// Capture the globals once: abandoned goroutines must not read them later.
+	nodeTimeout, seam := federationNodeTimeout, listRemoteDomains
+	results := make([]chan result, len(targets))
+	for i, n := range targets {
+		results[i] = make(chan result, 1)
+		go func(n nodes.Node, out chan<- result) {
+			nodeCtx, nodeCancel := context.WithTimeout(ctx, nodeTimeout)
+			defer nodeCancel()
+			remote, err := h.listNodeInstances(nodeCtx, n, seam)
+			out <- result{remote, err}
+		}(n, results[i])
+	}
+	for i, n := range targets {
+		var res result
+		select {
+		case res = <-results[i]:
+		case <-ctx.Done():
+			// Deadline reached: keep whatever this node already delivered.
+			select {
+			case res = <-results[i]:
+			default:
+				slog.Warn("federate_list_timeout", "node", n.Name)
+				federationNoteResult(n.ID, true)
+				h.nodes.MarkUnreachable(n.ID, "VM listing timed out")
+				vms = appendStale(vms, n)
+				continue
 			}
 		}
-		return "Cannot start VM: one of the configured storage files is missing or unreadable. Check the VM's disk and CDROM configuration."
-	case strings.Contains(msg, "machine type"):
-		return fmt.Sprintf("Cannot start VM: %s. The destination hypervisor does not support the machine type in the VM definition. Re-import the VM from a host with a compatible qemu version.", msg)
-	case strings.Contains(msg, "Cannot find 'efi' firmware"):
-		return "Cannot start VM: OVMF/EFI firmware is not installed on this host. Install the ovmf package (e.g. apt install ovmf) and try again."
+		if res.err != nil {
+			slog.Warn("federate_list_failed", "node", n.Name, "err", res.err)
+			federationNoteResult(n.ID, true)
+			if code, pending := nodes.AccessSetupCode(libvirt.ClassifyNodeError(res.err)); pending {
+				// Reachable or not, the cause is missing SSH access, not
+				// a down node: say so instead of marking it offline.
+				h.nodes.MarkAccessNotSetUp(n.ID, code)
+			} else {
+				h.nodes.MarkUnreachable(n.ID, "VM listing failed: "+res.err.Error())
+			}
+			vms = appendStale(vms, n)
+			continue
+		}
+		federationNoteResult(n.ID, false)
+		for j := range res.vms {
+			res.vms[j].Node = n.Name
+			res.vms[j].NodeID = n.ID
+		}
+		rememberListing(n.ID, res.vms)
+		vms = append(vms, res.vms...)
 	}
-	return msg
+	return vms
+}
+
+func appendStale(vms []models.VM, n nodes.Node) []models.VM {
+	for _, v := range staleFor(n.ID) {
+		v.Node, v.NodeID = n.Name, n.ID
+		vms = append(vms, v)
+	}
+	return vms
+}
+
+// listLibvirtNode lists a remote libvirt node through the Pool's long-lived
+// connector, bounded by ctx.
+func (h *Handler) listLibvirtNode(ctx context.Context, n nodes.Node, seam func(context.Context, string) ([]models.VM, error)) ([]models.VM, error) {
+	if seam != nil {
+		return seam(ctx, n.URI)
+	}
+	if h.libvirtPool == nil {
+		return nil, libvirt.ErrNodeUnreachable
+	}
+	conn, err := h.libvirtPool.Connector(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	type result struct {
+		vms []models.VM
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := conn.ListDomains()
+		done <- result{v, err}
+	}()
+	select {
+	case res := <-done:
+		return res.vms, res.err
+	case <-ctx.Done():
+		return nil, libvirt.ClassifyNodeError(ctx.Err())
+	}
+}
+
+// listNodeInstances lists one remote node's instances within ctx.
+func (h *Handler) listNodeInstances(ctx context.Context, n nodes.Node, seam func(context.Context, string) ([]models.VM, error)) ([]models.VM, error) {
+	if n.Driver() != nodes.BackendIncus {
+		return h.listLibvirtNode(ctx, n, seam)
+	}
+	type result struct {
+		vms []models.VM
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		backend, release, err := h.openIncusNode(ctx, n, remoteIncusListTimeout)
+		if err != nil {
+			done <- result{nil, err}
+			return
+		}
+		remote, err := backend.ListDomains()
+		release()
+		done <- result{remote, err}
+	}()
+	select {
+	case res := <-done:
+		return res.vms, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (h *Handler) GetVM(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	vm, err := h.compute.GetDomain(id)
+	node := r.URL.Query().Get("node")
+	op, release, err := h.operatorFor(node)
 	if err != nil {
 		jsonErr(w, http.StatusNotFound, err.Error())
 		return
 	}
+	defer release()
+	vm, err := op.GetDomain(id)
+	if err != nil {
+		slog.Warn("get_vm_failed", "id", id, "node", node, "err", err)
+		if errors.Is(err, compute.ErrNotFound) || libvirt.IsDomainNotFound(err) {
+			jsonErr(w, http.StatusNotFound, "instance not found")
+		} else {
+			jsonErr(w, http.StatusInternalServerError, "failed to read instance")
+		}
+		return
+	}
+	if h.isRemote() {
+		vm.Node, vm.NodeID = h.remoteNodeLabel()
+		vm.Hypervisor = "kvm"
+		mg := h.workloadStore().Managed(vm.NodeID, "kvm", id)
+		vm.Managed = &mg
+	} else if !h.isLocalTarget(node) {
+		vm.Node = node
+	} else {
+		local := []models.VM{vm}
+		if h.clusterHAEnabled() {
+			applyPacemakerManagementGroup(r.Context(), local, h.cpGroup())
+		}
+		vm = local[0]
+		if vm.Node == "" {
+			vm.Node = localNodeName()
+		}
+	}
 	jsonResp(w, http.StatusOK, vm)
+}
+
+// applyPacemakerManagement marks instances owned by Pacemaker (KVM and Incus)
+// so the UI can render them read-only; lifecycle actions are also rejected
+// server-side. It uses the default control-plane group; handlers call
+// applyPacemakerManagementGroup with the configured one.
+func applyPacemakerManagement(ctx context.Context, vms []models.VM) {
+	applyPacemakerManagementGroup(ctx, vms, ha.DefaultCPGroup)
+}
+
+func applyPacemakerManagementGroup(ctx context.Context, vms []models.VM, cpGroup string) {
+	probe := probeHAOwnership(ctx, cpGroup)
+	if len(probe.Workloads) == 0 && len(probe.Fallback) == 0 {
+		return
+	}
+	localName := localNodeName()
+	for i := range vms {
+		hv := vms[i].Hypervisor
+		if hv == "" {
+			hv = ha.KindKVM
+		}
+		if hv == ha.KindIncus {
+			// Incus workloads are cluster-wide (any member lists them); only
+			// instances of a registered remote endpoint are not ours.
+			if vms[i].NodeID != "" {
+				continue
+			}
+		} else if vms[i].Node != "" && vms[i].Node != "local" && vms[i].Node != localName &&
+			!probe.isMember(nodes.Node{Name: vms[i].Node}) {
+			// Remote libvirt nodes outside this Pacemaker cluster have their
+			// own view; members share the CIB (and the 409 guard).
+			continue
+		}
+		wl, ok, ambiguous := probe.ownerOf(vms[i].Name, hv)
+		if !ok || ambiguous {
+			continue
+		}
+		vms[i].ManagedBy = "pacemaker"
+		vms[i].HAKey = wl.Key
+		// The workload runs where crm_mon/pcs says, not where the panel runs.
+		// Exposed separately: vm.node is the routing key for GetVM and
+		// operatorFor and the Pacemaker name may not be in the registry.
+		if wl.Node != "" {
+			vms[i].PacemakerNode = wl.Node
+		}
+	}
+}
+
+// localNodeName is the identity of the host serving this request. It must be
+// read live: after a failover the panel runs on a different member while the
+// shared nodes.json still carries the previous hostname.
+func localNodeName() string {
+	if h, err := os.Hostname(); err == nil {
+		if h = strings.TrimSpace(h); h != "" {
+			return h
+		}
+	}
+	return "local"
+}
+
+// haGuardApplies reports whether this panel's Pacemaker view governs the
+// instance a request addresses: Incus workloads (cluster-wide), the local
+// node (empty, "local", its hostname, or its registry name/id) and a remote
+// libvirt node that is a member of the same Pacemaker cluster (it shares the
+// CIB). A node outside the cluster has its own manager.
+func (h *Handler) haGuardApplies(r *http.Request, hv string, probe haProbeResult) bool {
+	if hv == ha.KindIncus {
+		return true
+	}
+	if h.isRemote() {
+		return probe.isMember(h.remote.node)
+	}
+	node := r.URL.Query().Get("node")
+	if isLocalNode(node) {
+		return true
+	}
+	n, ok := h.nodeForTarget(node)
+	return ok && n.IsLocal()
+}
+
+// haOwnerFor resolves the URL id of an instance (workload name, libvirt
+// UUID, or anything else the backend accepts) to the canonical Pacemaker
+// workload. Pacemaker workloads are keyed by NAME while the UI addresses KVM
+// VMs by UUID: when the id is not a workload name, the domain is looked up
+// through the request's backend (local, or the remote node's) and its name is
+// matched, with the hypervisor of the resolved domain.
+func (h *Handler) haOwnerFor(r *http.Request, id, hv string) (wl ha.Workload, ok, ambiguous bool) {
+	probe := probeHAOwnership(r.Context(), h.cpGroup())
+	if !h.haGuardApplies(r, hv, probe) {
+		return ha.Workload{}, false, false
+	}
+	if wl, ok, ambiguous = probe.ownerOf(id, hv); ok || probe.empty() || h.compute == nil {
+		return wl, ok, ambiguous
+	}
+	vm, err := h.compute.GetDomain(id)
+	if err != nil || vm.Name == "" || vm.Name == id {
+		return ha.Workload{}, false, false
+	}
+	kind := strings.ToLower(vm.Hypervisor)
+	if kind != ha.KindIncus {
+		kind = ha.KindKVM
+	}
+	if hv != "" && hv != kind {
+		return ha.Workload{}, false, false
+	}
+	return probe.ownerOf(vm.Name, kind)
+}
+
+// isHAOwned reports whether the instance is a Pacemaker workload (managed or
+// unmanaged by a maintenance window) that this panel's view governs.
+func (h *Handler) isHAOwned(r *http.Request, id string) bool {
+	if !h.clusterHAEnabled() {
+		return false
+	}
+	_, ok, _ := h.haOwnerFor(r, id, requestHV(r))
+	return ok
+}
+
+func writeInstanceRunning(w http.ResponseWriter) {
+	jsonResp(w, http.StatusConflict, map[string]any{
+		"error": "the instance is running: stop it first, then delete it",
+		"code":  "instance_running",
+	})
+}
+
+// rejectPacemakerManaged returns 409 for an instance whose lifecycle belongs
+// to Pacemaker (KVM or Incus), whether it is addressed by name or UUID. A
+// workload inside a maintenance window is NOT rejected, so the safe-edit flow
+// (maintenance begin, edit, maintenance end) works.
+func (h *Handler) rejectPacemakerManaged(w http.ResponseWriter, r *http.Request, id string) bool {
+	return h.rejectPacemaker(w, r, id, requestHV(r), false)
+}
+
+// rejectPacemakerManagedStrict is rejectPacemakerManaged without the
+// maintenance exception: moving or migrating a workload behind Pacemaker's
+// back is never allowed, window or not.
+// hv forces the hypervisor ("" = take it from the request).
+func (h *Handler) rejectPacemakerManagedStrict(w http.ResponseWriter, r *http.Request, id, hv string) bool {
+	if hv == "" {
+		hv = requestHV(r)
+	}
+	return h.rejectPacemaker(w, r, id, hv, true)
+}
+
+func (h *Handler) rejectPacemaker(w http.ResponseWriter, r *http.Request, id, hv string, strict bool) bool {
+	if !h.clusterHAEnabled() {
+		return false
+	}
+	wl, ok, ambiguous := h.haOwnerFor(r, id, hv)
+	if !ok {
+		return false
+	}
+	if ambiguous {
+		jsonResp(w, http.StatusConflict, map[string]any{
+			"error": "a KVM VM and an Incus instance share this name and both are managed by Pacemaker; pass hv=kvm or hv=incus",
+			"code":  "ambiguous_workload",
+		})
+		return true
+	}
+	if !strict && maintenanceActive(wl, time.Now()) {
+		return false
+	}
+	msg := "instance is managed by Pacemaker; use the HA workload controls (or pcs) to start, stop or remove it"
+	if strict {
+		msg = "instance is managed by Pacemaker; use POST /api/ha/workloads/" + wl.Kind + "/" + wl.Name + "/move instead"
+	}
+	jsonResp(w, http.StatusConflict, map[string]any{"error": msg, "code": "pacemaker_managed", "ha_key": wl.Key})
+	return true
 }
 
 func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
@@ -90,9 +611,14 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusForbidden, err.Error())
 		return
 	}
+	// The next listing must show the new instance: no fresh shortcut.
+	defer invalidateFreshListings()
 	var req models.CreateVMRequest
 	if err := decodeBody(r, &req); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if h.rejectDrainingPlacement(w, req.Node) {
 		return
 	}
 	if err := validateVMName(req.Name); err != nil {
@@ -103,13 +629,30 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "tpm_version must be \"1.2\" or \"2.0\"")
 		return
 	}
-	if req.RAMMB <= 0 {
+	if req.RAMMB < 0 || req.VCPUs < 0 || req.DiskGB < 0 {
+		jsonErr(w, http.StatusBadRequest, "vcpus, ram_mb and disk_gb must be non-negative")
+		return
+	}
+	if req.RAMMB == 0 {
 		req.RAMMB = 2048
 	}
-	if req.VCPUs <= 0 {
+	// One RAM rule with Edit and the UI (vm_ram.go).
+	if e := checkRAMRule(&req.RAMMB, req.MinRAMMB, 0, req.AllowLowRAM); e != nil {
+		writeRAMRuleError(w, e)
+		return
+	}
+	// A local VM cannot reserve more RAM than the host has. Without this,
+	// absurd values were accepted and only failed later at start time.
+	if (req.Node == "" || req.Node == "local") && req.RAMMB > 0 {
+		if total := hostMemoryMB(); total > 0 && req.RAMMB > total {
+			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("ram_mb must not exceed this host's total memory (%d MB)", total))
+			return
+		}
+	}
+	if req.VCPUs == 0 {
 		req.VCPUs = 2
 	}
-	if req.DiskGB <= 0 {
+	if req.DiskGB == 0 && req.BaseImageID == "" {
 		req.DiskGB = 20
 	}
 
@@ -119,7 +662,21 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 	// happily (both are directory pools) and drop a qcow2 among the
 	// install media. Applies to admins too: this is storage layout, not
 	// permissions. Mirrors the frontend's pool selectors.
+	if req.Type == "" && req.Image != "" {
+		req.Type = "container"
+	}
 	isContainer := req.Type == "container" || req.Image != ""
+	// Fail closed: only the Incus secondary can create a container. The
+	// Settings flag is not proof — when the daemon socket is missing or
+	// unreachable, main.go keeps the KVM-only backend and libvirt ignores
+	// Type, creating a KVM domain for a container request (seen twice in the
+	// lab, once with the flag on but Incus never installed). Ask the
+	// backend, not the config.
+	if isContainer && req.BaseImageID == "" && !h.canCreateContainers() {
+		jsonErrCode(w, http.StatusConflict, "container_backend_unavailable",
+			"no Incus container backend is available on this host (disabled, or its daemon/socket is unreachable); install/start Incus, or create a virtual machine instead")
+		return
+	}
 	wantPurpose := compute.PoolPurposeDisk
 	if isContainer {
 		wantPurpose = compute.PoolPurposeContainer
@@ -134,6 +691,152 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 	// disk all name the same pool. Admins keep the historical behaviour
 	// (Incus resolves the pool from the profile).
 	owner, role, _ := audit.FromRequest(r)
+
+	// Remote node deploys are admin-only cluster operations. Incus targets
+	// use their own authenticated API and inventory; libvirt targets remain
+	// KVM-only and use the remote connector below.
+	// The local node addressed by hostname/id, or a remote entry that is
+	// this machine again (is_self), is a local create.
+	if req.Node != "" && req.Node != "local" && h.nodes != nil {
+		if t, ok := h.nodeForTarget(req.Node); ok && t.IsLocal() {
+			req.Node = ""
+		}
+	}
+	if req.BaseImageID != "" {
+		req.BaseImageID = strings.TrimSpace(req.BaseImageID)
+		if isContainer {
+			jsonErr(w, http.StatusBadRequest, "cached KVM base images cannot create Incus containers")
+			return
+		}
+		if req.Node != "" && req.Node != "local" {
+			jsonErr(w, http.StatusNotImplemented, "cached base images can only create VMs on this server")
+			return
+		}
+		if req.ExistingDiskPool != "" || req.ExistingDiskName != "" {
+			jsonErr(w, http.StatusBadRequest, "choose either a cached base image or an existing disk")
+			return
+		}
+		if req.BaseImageID != filepath.Base(req.BaseImageID) ||
+			strings.ContainsAny(req.BaseImageID, `/\`) || strings.Contains(req.BaseImageID, "..") {
+			jsonErr(w, http.StatusBadRequest, "invalid base image id")
+			return
+		}
+		if req.DiskGB > 1024 {
+			jsonErr(w, http.StatusBadRequest, "disk_gb must not exceed 1024 for a cached base image")
+			return
+		}
+		releaseBaseImage := h.acquireDeployLock("base-image:" + req.BaseImageID)
+		defer releaseBaseImage()
+		path, pool, found := h.findCachedBaseImage(req.BaseImageID)
+		if !found {
+			jsonErr(w, http.StatusNotFound, "cached base image not found")
+			return
+		}
+		if !cachedBaseImageIsQCow2(path) {
+			jsonErr(w, http.StatusBadRequest, "cached base image is not a valid qcow2 file")
+			return
+		}
+		req.BaseImagePool = pool
+		req.BaseImageName = filepath.Base(path)
+	}
+	// HA is enabled after creation by this server's Pacemaker, so it cannot
+	// follow a VM created on another node.
+	if req.HA != nil && req.Node != "" && req.Node != "local" && !h.isLocalTarget(req.Node) {
+		jsonErr(w, http.StatusBadRequest, "high availability can only be enabled for VMs created on this server")
+		return
+	}
+	if req.Node != "" && req.Node != "local" {
+		if role != models.RoleAdmin {
+			jsonErr(w, http.StatusForbidden, "only administrators can create VMs on a remote node")
+			return
+		}
+		if h.nodes != nil {
+			if target, ok := h.nodeForTarget(req.Node); ok && target.Driver() == nodes.BackendIncus {
+				if !target.Enabled {
+					jsonErr(w, http.StatusNotFound, "Incus node is disabled")
+					return
+				}
+				if !isContainer || req.Type != "container" {
+					jsonErr(w, http.StatusBadRequest, "remote Incus currently creates containers only")
+					return
+				}
+				h.createRemoteIncusVM(w, r, req, target)
+				return
+			}
+		}
+		if isContainer {
+			jsonErr(w, http.StatusBadRequest, "containers cannot be created on a remote node")
+			return
+		}
+		target, ok := h.nodeForTarget(req.Node)
+		if !ok || !target.Enabled || target.Driver() != nodes.BackendLibvirt {
+			jsonErrCode(w, http.StatusNotFound, "node_not_found", fmt.Sprintf("node %q not found", req.Node))
+			return
+		}
+		if req.CloudInit != nil {
+			cloudInitRemoteUnsupported(w, target)
+			return
+		}
+		// ISO / virtio ISO / existing disk are volume NAMES of the node's
+		// own pools (resolved below through its libvirt connection, never
+		// from this host's filesystem). The default bridge is read from
+		// this host's /sys, so a remote create needs an explicit bridge.
+		if e := validateRemoteMediaNames(&req); e != nil {
+			e.write(w, target)
+			return
+		}
+		if req.Network == "" {
+			jsonErrCode(w, http.StatusBadRequest, "network_required", "choose a network (bridge) of the target node")
+			return
+		}
+		if !libvirt.ValidRemoteBridgeName(req.Network) {
+			jsonErrCode(w, http.StatusBadRequest, "invalid_bridge", "the bridge name must be 1-15 characters of letters, digits, '.', '_' or '-' (for example vmbr0)")
+			return
+		}
+		if h.libvirtPool == nil {
+			jsonErrCode(w, http.StatusServiceUnavailable, "pool_unavailable", "remote libvirt connections are not initialized")
+			return
+		}
+		cctx, ccancel := context.WithTimeout(r.Context(), remoteLibvirtConnectTimeout)
+		conn, err := h.libvirtPool.Connector(cctx, target)
+		ccancel()
+		if err != nil {
+			writeNodeError(w, target, err)
+			return
+		}
+		if e := resolveRemoteMedia(conn, &req); e != nil {
+			e.write(w, target)
+			return
+		}
+		req.Scope = h.mediaScope(r)
+		vm, err := conn.CreateDomain(req)
+		if err != nil {
+			if errors.Is(err, libvirt.ErrExistingDiskInUse) {
+				jsonErrCode(w, http.StatusConflict, "existing_disk_in_use", err.Error())
+				return
+			}
+			slog.Warn("remote_vm_create_failed", "node", target.ID, "err", err)
+			jsonErr(w, http.StatusInternalServerError, "failed to create the VM on the node")
+			return
+		}
+		r = withDispatch(r, dispatchInfo{Node: target.Name, NodeID: target.ID, HV: "kvm"})
+		vm.Node = target.Name
+		resp := map[string]any{"id": vm.ID, "name": vm.Name, "node": vm.Node, "node_id": target.ID}
+		if vm.CreateWarning != "" {
+			resp["warning"] = vm.CreateWarning
+		}
+		jsonResp(w, http.StatusCreated, resp)
+		h.audit.Log(auditFor(r, "vm.create", vm.ID, map[string]interface{}{"name": vm.Name, "type": vm.Type, "hypervisor": vm.Hypervisor}))
+		return
+	}
+
+	// Creating on a specific Incus cluster member other than this one is an
+	// administrator operation.
+	if req.TargetMember != "" && !isLocalNode(req.TargetMember) && role != models.RoleAdmin {
+		jsonErr(w, http.StatusForbidden, "only administrators can create instances on another cluster member")
+		return
+	}
+
 	if isContainer && strings.TrimSpace(req.StoragePool) == "" && role != models.RoleAdmin {
 		pool := h.containerPoolName("")
 		if pool == "" {
@@ -173,22 +876,84 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusUnauthorized, "user not found")
 			return
 		}
-		if err := h.checkQuota(owner, 1, int64(req.VCPUs), req.RAMMB, req.DiskGB); err != nil {
+		diskGB := req.DiskGB
+		if req.ExistingDiskPool != "" && req.ExistingDiskName != "" {
+			diskGB = 0
+		}
+		if err := h.checkQuota(owner, 1, int64(req.VCPUs), req.RAMMB, diskGB); err != nil {
 			jsonErr(w, http.StatusConflict, err.Error())
 			return
 		}
-		// Per-pool disk cap (a new blank disk lands on req.StoragePool
-		// or the default pool — a container's pool was already resolved
-		// into req.StoragePool above; an existing disk is pre-allocated so it
-		// does not consume new disk quota). Pool ACL, however, must be
-		// checked in both cases: without this, a user restricted to a
-		// subset of pools could land a VM on a disallowed pool simply
-		// by pointing at an existing disk on it.
 		if req.ExistingDiskPool != "" && req.ExistingDiskName != "" {
 			if err := assertPoolAllowed(u, req.ExistingDiskPool); err != nil {
 				jsonErr(w, http.StatusForbidden, err.Error())
 				return
 			}
+			// The pool ACL says which pools the caller may use; it says
+			// nothing about whose disk this is. Without this check any
+			// operator could boot another user's disk as their own root
+			// filesystem and read or write its data (F7).
+			allowed, aerr := h.requireVolumeAccess(r, req.ExistingDiskPool, req.ExistingDiskName)
+			if aerr != nil {
+				jsonErr(w, http.StatusBadGateway, "could not verify existing disk ownership")
+				return
+			}
+			if !allowed {
+				jsonErr(w, http.StatusForbidden, "access denied: this disk belongs to another user")
+				return
+			}
+			gb, err := h.realVolumeDiskGB(req.ExistingDiskPool, req.ExistingDiskName)
+			if err != nil {
+				jsonErr(w, http.StatusConflict, "cannot verify existing disk size: "+err.Error())
+				return
+			}
+			atts, err := h.compute.FindVolumeAttachments(req.ExistingDiskPool, req.ExistingDiskName)
+			if err != nil {
+				jsonErr(w, http.StatusConflict, "cannot verify existing disk attachments: "+err.Error())
+				return
+			}
+			if len(atts) > 0 {
+				vms, err := h.compute.ListDomains()
+				if err != nil {
+					jsonErr(w, http.StatusConflict, "cannot verify existing disk usage: "+err.Error())
+					return
+				}
+				for _, att := range atts {
+					found := false
+					for _, vm := range vms {
+						if vm.ID != att.VMID {
+							continue
+						}
+						found = vm.OwnerID != ""
+						if vm.OwnerID == owner {
+							found = false
+							for _, d := range vm.Disks {
+								if d.Pool == req.ExistingDiskPool && filepath.Base(d.Source) == req.ExistingDiskName && countsAgainstQuota(d) {
+									gb -= d.SizeGB
+									found = true
+								}
+							}
+						}
+						break
+					}
+					if !found {
+						jsonErr(w, http.StatusConflict, "cannot verify existing disk attachment ownership or quota usage")
+						return
+					}
+				}
+			}
+			if gb < 0 {
+				gb = 0
+			}
+			// Hold the disk for the duration of the creation so a
+			// concurrent request cannot pass the same check. The
+			// reservation ledger performs the quota check itself.
+			release, rerr := h.reserveDiskQuota(owner, map[string]int64{req.ExistingDiskPool: gb})
+			if rerr != nil {
+				jsonErr(w, http.StatusConflict, rerr.Error())
+				return
+			}
+			defer release()
 		} else {
 			pool := req.StoragePool
 			if pool == "" {
@@ -198,10 +963,12 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 				jsonErr(w, http.StatusForbidden, err.Error())
 				return
 			}
-			if err := h.checkDiskQuota(owner, map[string]int64{pool: req.DiskGB}); err != nil {
-				jsonErr(w, http.StatusConflict, err.Error())
+			release, rerr := h.reserveDiskQuota(owner, map[string]int64{pool: req.DiskGB})
+			if rerr != nil {
+				jsonErr(w, http.StatusConflict, rerr.Error())
 				return
 			}
+			defer release()
 		}
 		// Network ACL: a restricted user can only land the VM's NIC on
 		// an allowed bridge. An empty req.Network falls back to the
@@ -256,10 +1023,37 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.RawIDMap != "" {
+		rawIDMap, err := compute.ValidateRawIDMap(req.RawIDMap)
+		if err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if rawIDMap != "" {
+			if !isContainer {
+				jsonErr(w, http.StatusBadRequest, "raw.idmap is only supported for unprivileged containers")
+				return
+			}
+			if req.Privileged != nil && *req.Privileged {
+				jsonErr(w, http.StatusBadRequest, "raw.idmap cannot be used on privileged containers")
+				return
+			}
+		}
+		req.RawIDMap = rawIDMap
+	}
 
 	req.Scope = h.mediaScope(r)
+	req.OwnerID = owner
 	vm, err := h.compute.CreateDomain(req)
 	if err != nil {
+		if errors.Is(err, compute.ErrExistingDiskInUse) {
+			jsonErrCode(w, http.StatusConflict, "existing_disk_in_use", err.Error())
+			return
+		}
+		if errors.Is(err, compute.ErrInvalidInput) {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if errors.Is(err, compute.ErrForbidden) {
 			jsonErr(w, http.StatusForbidden, err.Error())
 			return
@@ -268,43 +1062,107 @@ func (h *Handler) CreateVM(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if strings.Contains(err.Error(), "already exists") {
+			jsonErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		if strings.Contains(err.Error(), "Maximum CPUs greater than") {
+			jsonErr(w, http.StatusBadRequest, "vcpus exceeds the machine type limit")
+			return
+		}
+		if strings.Contains(err.Error(), "smaller than the base image") ||
+			strings.Contains(err.Error(), "standalone qcow2") ||
+			strings.Contains(err.Error(), "is not a host Linux bridge") ||
+			strings.Contains(err.Error(), "unknown LXD image remote") ||
+			strings.Contains(err.Error(), "no local image with fingerprint") ||
+			strings.Contains(err.Error(), "is required to create a container") {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// Record the owner in VM metadata for quota accounting.
-	if owner != "" {
+	// Incus stores the owner with the create request.
+	if owner != "" && vm.Hypervisor != "incus" {
 		_, _ = h.compute.UpdateVMMeta(vm.ID, models.VMMetaUpdate{OwnerID: &owner})
 	}
-	// Optional cloud-init provisioning (user / password / SSH key / hostname).
-	var createdPassword string
+	// Only a freshly created root disk belongs to the caller. An existing
+	// disk already has (or lacks) an owner, and claiming it here would let a
+	// group member take over a shared volume.
+	if req.ExistingDiskPool == "" && req.ExistingDiskName == "" {
+		h.recordVMDiskOwners(vm, owner)
+	}
+	resp := map[string]any{"id": vm.ID, "name": vm.Name}
+	if vm.CreateWarning != "" {
+		resp["warning"] = vm.CreateWarning
+	}
+	var cloudInitErr error
 	if req.CloudInit != nil {
-		// Remember the cloud-init username for later password resets.
-		if req.CloudInit.User != "" {
-			u := req.CloudInit.User
-			_, _ = h.compute.UpdateVMMeta(vm.ID, models.VMMetaUpdate{CiUser: &u})
-		}
-		createdPassword = req.CloudInit.Password
-		// LXD containers already received their cloud-init natively at
-		// creation (user.user-data / user.network-config config keys) —
-		// the NoCloud ISO path is KVM-only and would 501 on a container.
+		// Incus receives native cloud-init data with the create request.
 		if vm.Hypervisor != "incus" {
-			if err := h.applyCloudInit(vm.ID, vm.Name, req.CloudInit); err != nil {
-				jsonResp(w, http.StatusCreated, map[string]any{
-					"id":      vm.ID,
-					"name":    vm.Name,
-					"warning": "cloud-init failed: " + err.Error(),
-				})
-				return
+			if req.CloudInit.User != "" {
+				u := req.CloudInit.User
+				_, _ = h.compute.UpdateVMMeta(vm.ID, models.VMMetaUpdate{CiUser: &u})
 			}
+			cloudInitErr = h.applyCloudInit(vm.ID, vm.Name, req.CloudInit)
+		}
+		if cloudInitErr != nil {
+			warning := "cloud-init failed: " + cloudInitErr.Error()
+			if vm.CreateWarning != "" {
+				warning = vm.CreateWarning + ". " + warning
+			}
+			resp["warning"] = warning
+		} else if req.CloudInit.Password != "" {
+			resp["password"] = req.CloudInit.Password
+			resp["password_warning"] = "Save this password! It won't be shown again."
 		}
 	}
-	h.audit.Log(auditFor(r, "vm.create", vm.ID, map[string]interface{}{"name": vm.Name}))
-	resp := map[string]any{"id": vm.ID, "name": vm.Name}
-	if createdPassword != "" {
-		resp["password"] = createdPassword
-		resp["password_warning"] = "Save this password! It won't be shown again."
+	h.audit.Log(auditFor(r, "vm.create", vm.ID, map[string]any{"name": vm.Name, "type": vm.Type, "hypervisor": vm.Hypervisor}))
+	if cloudInitErr == nil {
+		h.addCreatedHAResult(r, vm, req.HA, resp)
+	} else if req.HA != nil {
+		resp["ha_warning"] = "high availability was not enabled because cloud-init failed"
 	}
 	jsonResp(w, http.StatusCreated, resp)
+}
+
+// haWorkloadKeyFor maps an instance to the Pacemaker workload key. The
+// local Incus backend always uses the "default" project.
+func haWorkloadKeyFor(vm models.VM) ha.WorkloadKey {
+	if vm.Hypervisor == "incus" {
+		return ha.WorkloadKey{Kind: ha.KindIncus, Project: "default", Name: vm.Name}
+	}
+	return ha.WorkloadKey{Kind: ha.KindKVM, Name: vm.Name}
+}
+
+// addCreatedHAResult enables HA for a freshly created instance when the
+// request asked for it. It runs after cloud-init so the first start already
+// has its seed. The VM stays created when HA is refused; the reason goes to
+// ha_warning so the operator can retry from the HA toggle.
+func (h *Handler) addCreatedHAResult(r *http.Request, vm models.VM, opts *models.CreateHAOptions, resp map[string]any) {
+	if opts == nil {
+		return
+	}
+	key := haWorkloadKeyFor(vm)
+	_, e := h.enableWorkload(r, key, enableRequest{
+		AllowedNodes:       opts.AllowedNodes,
+		PreferredNode:      opts.PreferredNode,
+		Stickiness:         opts.Stickiness,
+		MigrationThreshold: opts.MigrationThreshold,
+	})
+	if e != nil {
+		resp["ha_warning"] = "VM created, but high availability was not enabled: " + e.Msg
+		return
+	}
+	resp["ha"] = true
+}
+
+// canCreateContainers reports whether the effective compute backend can
+// actually create Incus containers, regardless of the Settings flag.
+func (h *Handler) canCreateContainers() bool {
+	type containerCapable interface{ HasContainerBackend() bool }
+	c, ok := h.compute.(containerCapable)
+	return ok && c.HasContainerBackend()
 }
 
 func (h *Handler) UpdateVM(w http.ResponseWriter, r *http.Request) {
@@ -323,6 +1181,23 @@ func (h *Handler) UpdateVM(w http.ResponseWriter, r *http.Request) {
 	if req.TPMVersion != nil && !validTPMVersions[*req.TPMVersion] {
 		jsonErr(w, http.StatusBadRequest, "tpm_version must be \"1.2\" or \"2.0\"")
 		return
+	}
+	// One RAM rule with create and the UI (vm_ram.go). A floor-only change
+	// is checked against the VM's current RAM when it can be read.
+	{
+		var minRAM, current int64
+		if req.MinRAMMB != nil {
+			minRAM = *req.MinRAMMB
+		}
+		if minRAM > 0 && req.RAMMB == nil && h.compute != nil {
+			if cur, err := h.compute.GetDomain(id); err == nil {
+				current = cur.RAMMB
+			}
+		}
+		if e := checkRAMRule(req.RAMMB, minRAM, current, req.AllowLowRAM); e != nil {
+			writeRAMRuleError(w, e)
+			return
+		}
 	}
 
 	// Quota: growing vCPU/RAM on a VM counts against its owner.
@@ -371,10 +1246,29 @@ func (h *Handler) UpdateVM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.RawIDMap != nil {
+		rawIDMap, err := compute.ValidateRawIDMap(*req.RawIDMap)
+		if err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if rawIDMap != "" && req.Privileged != nil && *req.Privileged {
+			jsonErr(w, http.StatusBadRequest, "raw.idmap cannot be used on privileged containers")
+			return
+		}
+		req.RawIDMap = &rawIDMap
+	}
 
 	req.Scope = h.mediaScope(r)
+	// Best-effort snapshot for the audit detail: without it the row can say
+	// which fields changed but not from what.
+	before, _ := h.compute.GetDomain(id)
 	vm, err := h.compute.UpdateDomain(id, req)
 	if err != nil {
+		if errors.Is(err, compute.ErrInvalidInput) {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if errors.Is(err, compute.ErrForbidden) {
 			jsonErr(w, http.StatusForbidden, err.Error())
 			return
@@ -383,10 +1277,14 @@ func (h *Handler) UpdateVM(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusConflict, err.Error())
 			return
 		}
+		if errors.Is(err, compute.ErrSPICEUnavailable) {
+			jsonErrCode(w, http.StatusConflict, "spice_unavailable", err.Error())
+			return
+		}
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	h.audit.Log(auditFor(r, "vm.update", id, nil))
+	h.audit.Log(auditFor(r, "vm.update", id, vmUpdateAudit(vm, before, req)))
 	jsonResp(w, http.StatusOK, vm)
 }
 
@@ -396,11 +1294,90 @@ func (h *Handler) DeleteVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
+	username, role, _ := audit.FromRequest(r)
+	if role != models.RoleAdmin && (username == "" || h.ownerOf(id) != username) {
+		jsonErr(w, http.StatusForbidden, "only the owner can delete this instance")
+		return
+	}
+	if h.rejectPacemakerManaged(w, r, id) {
+		return
+	}
+	if h.isRemote() {
+		h.deleteRemoteVM(w, r, id)
+		return
+	}
+	// Remote node: the instance lives on another host. Delete it there and
+	// return — the disk sweep, firewall and scheduler cleanup below are all
+	// local-side concerns owned by the remote node instead.
+	if node := r.URL.Query().Get("node"); !isLocalNode(node) {
+		op, release, err := h.operatorFor(node)
+		if err != nil {
+			jsonErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		defer release()
+		deleteDisks := r.URL.Query().Get("disks") == "true" ||
+			r.URL.Query().Get("delete_disks") == "true" ||
+			r.URL.Query().Get("deleteDisks") == "true" ||
+			r.URL.Query().Get("disks") == "1"
+		// Capture the disks before undefining: their pool and source are
+		// only reachable through the domain XML.
+		vm, _ := op.GetDomain(id)
+		if err := op.DeleteDomain(id); err != nil {
+			h.vmActionErr(w, err, nil)
+			return
+		}
+		var deleted, kept []string
+		if deleteDisks {
+			for _, disk := range vm.Disks {
+				if disk.Device != "disk" || disk.Pool == "" || disk.Source == "" || disk.Type == "block" {
+					continue
+				}
+				name := filepath.Base(disk.Source)
+				if name == "/" || name == "." || name == "" {
+					continue
+				}
+				if allowed, _ := h.requireVolumeAccess(r, disk.Pool, name); !allowed {
+					kept = append(kept, disk.Source)
+					continue
+				}
+				if err := op.DeleteStorageVolume(disk.Pool, name); err != nil {
+					kept = append(kept, disk.Source)
+					continue
+				}
+				if h.volumeOwners != nil {
+					_ = h.volumeOwners.Delete(disk.Pool, name)
+				}
+				deleted = append(deleted, disk.Source)
+			}
+		}
+		h.audit.Log(auditFor(r, "vm.delete", id, map[string]interface{}{
+			"node": node, "disks_deleted": deleted,
+		}))
+		jsonResp(w, http.StatusOK, map[string]any{
+			"status": "deleted", "disks_deleted": deleted, "disks_kept": kept,
+		})
+		return
+	}
 	// Capture the VM name BEFORE undefining: the disk-cleanup naming
 	// convention (<vm>.qcow2, <vm>-<dev>.qcow2) is name-based.
 	vm, _ := h.compute.GetDomain(id)
-	deleteDisks := r.URL.Query().Get("disks") == "true"
+	// An HA workload in a maintenance window passes the Pacemaker guard, but
+	// deleting it while it runs would pull the instance from under its
+	// resource agent: ask the operator to stop it first.
+	if vm.State == models.VMStateRunning && h.isHAOwned(r, id) {
+		writeInstanceRunning(w)
+		return
+	}
+	deleteDisks := r.URL.Query().Get("disks") == "true" ||
+		r.URL.Query().Get("delete_disks") == "true" ||
+		r.URL.Query().Get("deleteDisks") == "true" ||
+		r.URL.Query().Get("disks") == "1"
 	if err := h.compute.DeleteDomain(id); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "instance is running") {
+			writeInstanceRunning(w)
+			return
+		}
 		h.vmActionErr(w, err, nil)
 		return
 	}
@@ -410,18 +1387,45 @@ func (h *Handler) DeleteVM(w http.ResponseWriter, r *http.Request) {
 	// still backed by it is something the operator has to know about,
 	// not something to discover later as unexplained used space.
 	var disksKept []string
-	if deleteDisks && vm.Name != "" {
+	if deleteDisks && vm.Name != "" && vm.Hypervisor != "incus" {
 		// Pass the VM's ACTUAL disk filenames, not just the name-based
 		// convention: after a rename the disk keeps its original filename
 		// (<oldname>.qcow2), so a name-only sweep would orphan it.
 		var diskNames []string
+		var keptByOwnership []string
+		type volRef struct{ pool, name string }
+		var removedRefs []volRef
 		for _, d := range vm.Disks {
-			if d.Device == "disk" && d.Name != "" {
-				diskNames = append(diskNames, d.Name)
+			if d.Device != "disk" || d.Name == "" {
+				continue
 			}
+			pool, volName := d.Pool, filepath.Base(d.Source)
+			if pool != "" && volName != "" {
+				// Ownership, not just attachment: a volume registered to
+				// another user must survive even when it is mounted on this
+				// VM (F7/F9 let it be mounted in the first place).
+				if allowed, _ := h.requireVolumeAccess(r, pool, volName); !allowed {
+					keptByOwnership = append(keptByOwnership, d.Source)
+					continue
+				}
+				removedRefs = append(removedRefs, volRef{pool, volName})
+			}
+			diskNames = append(diskNames, d.Name)
 		}
 		var derr error
 		disksDeleted, disksKept, derr = h.compute.DeleteVMDiskFiles(vm.Name, diskNames...)
+		disksKept = append(disksKept, keptByOwnership...)
+		if h.volumeOwners != nil {
+			deleted := make(map[string]bool, len(disksDeleted))
+			for _, path := range disksDeleted {
+				deleted[filepath.Base(path)] = true
+			}
+			for _, ref := range removedRefs {
+				if deleted[ref.name] {
+					_ = h.volumeOwners.Delete(ref.pool, ref.name)
+				}
+			}
+		}
 		if derr != nil {
 			h.logError("vm_disk_cleanup_failed", derr, vm.Name)
 		} else if len(disksKept) > 0 {
@@ -453,7 +1457,7 @@ func (h *Handler) DeleteVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if h.vmSchedStore != nil {
-		if err := h.vmSchedStore.Set(id, vmsched.Schedule{}); err != nil {
+		if err := h.vmSchedStore.Set(h.schedScope(), id, vmsched.Schedule{}); err != nil {
 			h.logError("vmsched_cleanup_after_delete_failed", err, id)
 		} else if h.vmScheduler != nil {
 			h.vmScheduler.Rebuild()
@@ -471,1034 +1475,41 @@ func (h *Handler) DeleteVM(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// vmActionErr writes the right HTTP status for an instance operation:
-// compute.ErrNotImplemented → 501 (the hypervisor backend does not
-// support this operation, e.g. an LXD container before Fase 2), anything
-// else → 500. Keeps containers from surfacing confusing internal errors.
-func (h *Handler) vmActionErr(w http.ResponseWriter, err error, humanize func(error) string) {
-	if errors.Is(err, compute.ErrNotImplemented) {
-		jsonErr(w, http.StatusNotImplemented, err.Error())
-		return
-	}
-	// State conflicts (start while running, force-off while stopped,
-	// resume while not paused, ...) are a 409, not a 500.
-	if errors.Is(err, compute.ErrDomainNotRunning) ||
-		errors.Is(err, compute.ErrDomainNotPaused) ||
-		errors.Is(err, compute.ErrDomainAlreadyRunning) {
-		jsonErr(w, http.StatusConflict, err.Error())
-		return
-	}
-	if humanize != nil {
-		jsonErr(w, http.StatusInternalServerError, humanize(err))
-		return
-	}
-	jsonErr(w, http.StatusInternalServerError, err.Error())
-}
-
-func (h *Handler) StartVM(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "control_power"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	if err := h.checkStartQuota(id); err != nil {
-		jsonErr(w, http.StatusConflict, err.Error())
-		return
-	}
-	if err := h.compute.StartDomain(id); err != nil {
-		h.vmActionErr(w, err, humanizeStartError)
-		return
-	}
-	// Re-apply the firewall so port forwards for this VM take effect
-	// once it boots and grabs its IP. Best-effort: a failure here is
-	// logged, never fatal to the start.
-	if h.fwMgr != nil {
-		if _, ferr := h.fwMgr.Apply(); ferr != nil {
-			h.logError("firewall_reapply_after_start_failed", ferr, id)
-		}
-	}
-	h.audit.Log(auditFor(r, "vm.start", id, nil))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "started"})
-}
-
-func (h *Handler) ShutdownVM(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "control_power"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	if err := h.compute.ShutdownDomain(id); err != nil {
+// deleteRemoteVM deletes a VM of a remote libvirt node. With ?disks=true the
+// volumes are removed THROUGH LIBVIRT on that node (never the local-FS sweep
+// of DeleteVMDiskFiles, which would act on this host). Local-side cleanup
+// (firewall, scheduler, covers) does not apply: those stores belong to the
+// node that owns the VM.
+func (h *Handler) deleteRemoteVM(w http.ResponseWriter, r *http.Request, id string) {
+	vm, _ := h.compute.GetDomain(id)
+	q := r.URL.Query()
+	deleteDisks := q.Get("disks") == "true" || q.Get("delete_disks") == "true" ||
+		q.Get("deleteDisks") == "true" || q.Get("disks") == "1"
+	if err := h.compute.DeleteDomain(id); err != nil {
 		h.vmActionErr(w, err, nil)
 		return
 	}
-	h.ejectISOsAfterShutdown(id)
-	h.audit.Log(auditFor(r, "vm.shutdown", id, nil))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "shutdown"})
-}
-
-func (h *Handler) ForceOffVM(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "control_power"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	if err := h.compute.ForceOffDomain(id); err != nil {
-		h.vmActionErr(w, err, nil)
-		return
-	}
-	h.ejectISOsAfterShutdown(id)
-	h.audit.Log(auditFor(r, "vm.forceoff", id, nil))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "force off"})
-}
-
-// ejectISOsAfterShutdown implements two per-VM post-shutdown options:
-//
-//   - eject_iso_on_shutdown: every cdrom drive that still has media
-//     inserted is emptied so a leftover ISO doesn't boot again.
-//   - install_mode: a freshly created VM booted from its installer ISO;
-//     after the first successful shutdown the media is ejected, boot
-//     order goes back to the disk and the flag clears, so the installed
-//     OS boots normally from then on.
-//
-// Best-effort only: a failed step is logged, never fails the shutdown,
-// and containers (incus) are skipped implicitly — they expose neither
-// WebKVM metadata nor cdrom drives.
-func (h *Handler) ejectISOsAfterShutdown(id string) {
-	meta, err := h.compute.GetVMMeta(id)
-	if err != nil || (!meta.EjectISOOnShutdown && !meta.InstallMode) {
-		return
-	}
-	vm, err := h.compute.GetDomain(id)
-	if err != nil {
-		h.logError("iso_eject_meta_domain_lookup_failed", err, id)
-		return
-	}
-	for _, d := range vm.Disks {
-		if d.Device != "cdrom" || d.Source == "" {
-			continue
-		}
-		if err := h.compute.UpdateDiskSource(id, d.Target, ""); err != nil {
-			h.logError("iso_eject_after_shutdown_failed", err, id+"/"+d.Target)
-			continue
-		}
-		slog.Info("iso_ejected_after_shutdown", "vm_id", id, "target", d.Target, "source", d.Source)
-	}
-	if meta.InstallMode {
-		if err := h.compute.SetBootDevice(id, "disk"); err != nil {
-			h.logError("install_mode_boot_reset_failed", err, id)
-		} else {
-			slog.Info("install_mode_boot_reset_to_disk", "vm_id", id)
-		}
-		installed := false
-		if _, err := h.compute.UpdateVMMeta(id, models.VMMetaUpdate{InstallMode: &installed}); err != nil {
-			h.logError("install_mode_clear_failed", err, id)
-		}
-	}
-}
-
-func (h *Handler) RebootVM(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "control_power"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	if err := h.compute.RebootDomain(id); err != nil {
-		h.vmActionErr(w, err, nil)
-		return
-	}
-	if h.fwMgr != nil {
-		if _, ferr := h.fwMgr.Apply(); ferr != nil {
-			h.logError("firewall_reapply_after_reboot_failed", ferr, id)
-		}
-	}
-	h.audit.Log(auditFor(r, "vm.reboot", id, nil))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "reboot"})
-}
-
-func (h *Handler) SuspendVM(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "control_power"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	if err := h.compute.SuspendDomain(id); err != nil {
-		h.vmActionErr(w, err, nil)
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.suspend", id, nil))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "suspended"})
-}
-
-func (h *Handler) ResumeVM(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "control_power"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	if err := h.checkStartQuota(id); err != nil {
-		jsonErr(w, http.StatusConflict, err.Error())
-		return
-	}
-	if err := h.compute.ResumeDomain(id); err != nil {
-		h.vmActionErr(w, err, nil)
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.resume", id, nil))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "resumed"})
-}
-
-func (h *Handler) ListSnapshots(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	snaps, err := h.compute.ListSnapshots(id)
-	if err != nil {
-		if errors.Is(err, compute.ErrNotImplemented) {
-			jsonResp(w, http.StatusOK, []models.Snapshot{})
-			return
-		}
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if snaps == nil {
-		snaps = []models.Snapshot{}
-	}
-	jsonResp(w, http.StatusOK, snaps)
-}
-
-// SnapshotWithVM is a models.Snapshot tagged with the VM it belongs
-// to, for the cross-fleet snapshots view.
-type SnapshotWithVM struct {
-	models.Snapshot
-	VMID   string `json:"vm_id"`
-	VMName string `json:"vm_name"`
-}
-
-// ListAllSnapshots aggregates snapshots across every VM. This is N+1
-// over libvirt (one ListSnapshots call per domain), which is fine at
-// the domain counts this product targets (homelab/small-team, not a
-// hyperscaler); a VM whose snapshot list fails to load is skipped
-// rather than failing the whole request, so one broken domain doesn't
-// take down the fleet view.
-func (h *Handler) ListAllSnapshots(w http.ResponseWriter, r *http.Request) {
-	vms, err := h.compute.ListDomains()
-	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Scope to the caller's own/group/tag VMs. Without this the fleet
-	// snapshot view leaked every VM's snapshot names to any viewer.
-	vms = h.filterVMsByACL(r, vms)
-
-	var mu sync.Mutex
-	out := make([]SnapshotWithVM, 0, len(vms))
-	var wg sync.WaitGroup
-	// Limit concurrency to avoid hammering the backend unnecessarily.
-	// 10 concurrent requests strikes a good balance for libvirt.
-	sem := make(chan struct{}, 10)
-
-	for _, vm := range vms {
-		wg.Add(1)
-		go func(vm models.VM) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			snaps, err := h.compute.ListSnapshots(vm.ID)
-			if err != nil {
-				return
-			}
-
-			if len(snaps) > 0 {
-				mu.Lock()
-				for _, s := range snaps {
-					out = append(out, SnapshotWithVM{Snapshot: s, VMID: vm.ID, VMName: vm.Name})
-				}
-				mu.Unlock()
-			}
-		}(vm)
-	}
-
-	wg.Wait()
-
-	jsonResp(w, http.StatusOK, map[string]any{"snapshots": out})
-}
-
-func (h *Handler) CreateSnapshot(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "snapshots"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	var req models.CreateSnapshotRequest
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.Name == "" {
-		jsonErr(w, http.StatusBadRequest, "name is required")
-		return
-	}
-	// A memory (RAM+disk) snapshot can take a while on a busy VM; run it
-	// as a background job so the request returns immediately (202) and
-	// the client polls /api/jobs/{id}.
-	job := submitJob(jobOwner(r), "snapshot:"+req.Name, func() (any, error) {
-		snap, err := h.compute.CreateSnapshot(id, req)
-		if err != nil {
-			return nil, err
-		}
-		h.audit.Log(auditFor(r, "vm.snapshot_create", id, map[string]interface{}{
-			"snap":            snap.Name,
-			"allocated_bytes": snap.SizeAtSnapBytes,
-		}))
-		return snap, nil
-	})
-	jsonResp(w, http.StatusAccepted, map[string]string{"job": job.ID})
-}
-
-func (h *Handler) DeleteSnapshot(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "snapshots"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	sid := chi.URLParam(r, "sid")
-	allocated, err := h.compute.DeleteSnapshot(id, sid)
-	if err != nil {
-		h.vmActionErr(w, err, nil)
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.snapshot_delete", id, map[string]interface{}{
-		"snap":            sid,
-		"allocated_bytes": allocated,
-	}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "deleted"})
-}
-
-func (h *Handler) RevertSnapshot(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "snapshots"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	sid := chi.URLParam(r, "sid")
-	// A revert restores the snapshot's domain XML, <metadata> included,
-	// so it would also roll back the admin-only Shared flag (re-sharing
-	// a template an admin since unshared). Keep the current value. An
-	// unreadable meta fails safe to "not shared".
-	prevShared := false
-	if m, merr := h.compute.GetVMMeta(id); merr == nil {
-		prevShared = m.Shared
-	}
-	if err := h.compute.RevertSnapshot(id, sid); err != nil {
-		h.vmActionErr(w, err, nil)
-		return
-	}
-	if m, merr := h.compute.GetVMMeta(id); merr != nil || m.Shared != prevShared {
-		if _, uerr := h.compute.UpdateVMMeta(id, models.VMMetaUpdate{Shared: &prevShared}); uerr != nil {
-			slog.Warn("snapshot_revert_shared_restore_failed", "id", id, "err", uerr)
-		}
-	}
-	h.audit.Log(auditFor(r, "vm.snapshot_revert", id, map[string]interface{}{"snap": sid}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "reverted"})
-}
-
-// CloneFromSnapshot spins the state of an existing snapshot up as a NEW
-// VM, leaving the source VM (and its current state) untouched. The disk
-// conversion is a full qcow2 copy, so like CloneVM it runs as a
-// background job and answers 202 + {job}.
-func (h *Handler) CloneFromSnapshot(w http.ResponseWriter, r *http.Request) {
-	if err := h.requirePermission(r, "snapshots"); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	id := chi.URLParam(r, "id")
-	sid := chi.URLParam(r, "sid")
-	var req models.CloneFromSnapshotRequest
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if err := validateVMName(req.Name); err != nil {
-		jsonErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	// The snapshot's state is exported with qemu-img, which cannot read
-	// a qcow2 that a running QEMU holds the write lock on. Fail fast
-	// here rather than inside the background job.
-	if src, gerr := h.compute.GetDomain(id); gerr != nil {
-		jsonErr(w, http.StatusNotFound, gerr.Error())
-		return
-	} else if src.State != models.VMStateShutoff {
-		jsonErr(w, http.StatusConflict, "the VM must be stopped to clone from a snapshot: its disk cannot be safely read while running")
-		return
-	}
-	owner, _, _ := audit.FromRequest(r)
-	job := submitJob(jobOwner(r), "snapshot-clone:"+req.Name, func() (any, error) {
-		vm, err := h.compute.CloneFromSnapshot(id, sid, req)
-		if err != nil {
-			return nil, err
-		}
-		// A copy must not inherit the source's Shared flag or owner.
-		notShared := false
-		upd := models.VMMetaUpdate{Shared: &notShared}
-		if owner != "" {
-			upd.OwnerID = &owner
-		}
-		_, _ = h.compute.UpdateVMMeta(vm.ID, upd)
-		if req.Start {
-			if serr := h.compute.StartDomain(vm.ID); serr != nil {
-				slog.Warn("snapshot_clone_start_failed", "id", vm.ID, "err", serr)
-			}
-		}
-		h.audit.Log(auditFor(r, "vm.snapshot_clone", id, map[string]interface{}{
-			"snap":   sid,
-			"new_id": vm.ID,
-			"name":   req.Name,
-		}))
-		return vm, nil
-	})
-	jsonResp(w, http.StatusAccepted, map[string]string{"job": job.ID})
-}
-
-// Disk handlers
-
-func (h *Handler) ListDisks(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	vm, err := h.compute.GetDomain(id)
-	if err != nil {
-		jsonErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	jsonResp(w, http.StatusOK, vm.Disks)
-}
-
-func (h *Handler) CreateDisk(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	var req models.AttachDiskRequest
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if err := normalizeAttachDiskRequest(&req); err != nil {
-		jsonErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	req.Scope = h.mediaScope(r)
-	if req.ZVol != "" {
-		_, role, _ := audit.FromRequest(r)
-		if role != models.RoleAdmin {
-			jsonErr(w, http.StatusForbidden, "attaching ZFS volumes is restricted to administrators")
-			return
-		}
-		cleanZVol := strings.TrimPrefix(strings.TrimSpace(req.ZVol), "/dev/zvol/")
-		if err := zvol.ValidName(cleanZVol); err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		// ZVol collision guard: 409 if another VM is already using this zvol
-		if atts, aerr := h.compute.FindZVolAttachments(cleanZVol); aerr == nil {
-			for _, a := range atts {
-				if a.VMID != id {
-					jsonErr(w, http.StatusConflict,
-						fmt.Sprintf("ZFS volume %s is already attached to VM %q (%s)", cleanZVol, a.VMName, a.Target))
-					return
-				}
-			}
-		}
-		zinfo, zerr := zvol.Resolve(r.Context(), cleanZVol)
-		if zerr != nil {
-			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("invalid ZFS volume %q: %v", cleanZVol, zerr))
-			return
-		}
-		// Data inspection guard: 409 without force if zvol already holds data
-		if !req.Force {
-			if probe, perr := diskprobe.Basic(r.Context(), zinfo.Device); perr == nil && probe.HasData {
-				detail := fmt.Sprintf("ZFS volume %s already contains data (format %s, %d bytes allocated)",
-					cleanZVol, probe.Format, probe.Allocated)
-				if probe.BackingFile != "" {
-					detail += fmt.Sprintf(", backed by %s", filepath.Base(probe.BackingFile))
-				}
-				jsonErr(w, http.StatusConflict,
-					detail+"; pass force=true to attach it anyway")
-				return
-			}
-		}
-	}
-	if req.Source != "" {
-		if err := h.validateDiskSourceForCaller(r, req.Source); err != nil {
-			jsonErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-		// A disk image may be attached to at most one VM at a time.
-		// Sharing one image between two VMs means two independent write
-		// streams into the same qcow2/raw file — silent, inescapable
-		// data corruption. Refuse unless the only existing attachment is
-		// this same VM (idempotent re-attach). Read-only media is exempt
-		// (sourceMayBeShared): a cdrom's ISO is opened read-only by QEMU,
-		// so one install image may boot any number of VMs.
-		if !h.sourceMayBeShared(req.Device, req.Source) {
-			if err := h.checkSourceNotAttachedElsewhere(id, req.Source); err != nil {
-				jsonErr(w, http.StatusConflict, err.Error())
-				return
-			}
-		}
-		// Refuse to attach a disk image that already contains data unless
-		// the operator explicitly forces it. A disk that already holds a
-		// guest OS or another VM's data will not behave like a blank disk
-		// — the resulting VM silently fails to boot, or its filesystem is
-		// clobbered. Only .img/.qcow2 style images are inspected; ISOs
-		// (cdrom) are never blocked.
-		if req.Device == "disk" && !req.Force {
-			if probe, perr := diskprobe.Basic(r.Context(), req.Source); perr == nil && probe.HasData {
-				detail := fmt.Sprintf("disk image %s already contains data (format %s, %d bytes allocated)",
-					filepath.Base(req.Source), probe.Format, probe.Allocated)
-				if probe.BackingFile != "" {
-					detail += fmt.Sprintf(", backed by %s", filepath.Base(probe.BackingFile))
-				}
-				jsonErr(w, http.StatusConflict,
-					detail+"; pass force=true to attach it anyway")
-				return
-			}
-		}
-	}
-	// A brand new disk must be allocated in a pool that holds disks.
-	// Only checked when a disk is actually created (SizeGB > 0): an
-	// attachment of an existing file names its pool for bookkeeping
-	// only, and a cdrom legitimately points into the ISO pool.
-	if req.SizeGB > 0 && req.Device != "cdrom" {
-		if err := h.assertPoolPurpose(req.Pool, compute.PoolPurposeDisk); err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	// Per-pool disk quota: a newly attached disk consumes space in its
-	// pool (cdrom/ISO attachments don't allocate a disk image).
-	if req.SizeGB > 0 {
-		if owner := h.ownerOf(id); owner != "" {
-			if u, gerr := h.userStore.Get(owner); gerr == nil && u.Role != models.RoleAdmin {
-				pool := req.Pool
-				if pool == "" {
-					pool = h.defaultPool()
-				}
-				if err := assertPoolAllowed(u, pool); err != nil {
-					jsonErr(w, http.StatusForbidden, err.Error())
-					return
-				}
-				if err := h.checkDiskQuota(owner, map[string]int64{pool: req.SizeGB}); err != nil {
-					jsonErr(w, http.StatusConflict, err.Error())
-					return
-				}
-			}
-		}
-	}
-	if err := h.compute.AttachDisk(id, req); err != nil {
-		if strings.Contains(err.Error(), "resolve cdrom media") || strings.Contains(err.Error(), "media file") || strings.Contains(err.Error(), "ambiguous media") {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.disk_attach", id, map[string]interface{}{"bus": req.Bus, "device": req.Device, "zvol": req.ZVol}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "attached"})
-}
-
-// normalizeAttachDiskRequest defaults an omitted device to "disk" and
-// rejects device/bus values libvirt would refuse. Without it a request
-// with no device reached libvirt as an empty device (500) after the new
-// volume had already been created.
-func normalizeAttachDiskRequest(req *models.AttachDiskRequest) error {
-	if req.ZVol != "" {
-		if req.Source != "" {
-			return errors.New("cannot specify both 'source' and 'zvol'")
-		}
-		if req.Device == "cdrom" {
-			return errors.New("cannot attach ZFS volume as cdrom device")
-		}
-		req.Device = "disk"
-	}
-	if req.Device == "" {
-		req.Device = "disk"
-	}
-	if req.Device != "disk" && req.Device != "cdrom" {
-		return fmt.Errorf("invalid device %q (expected disk or cdrom)", req.Device)
-	}
-	// An empty bus is fine: AttachDisk picks virtio for disks and sata
-	// for cdroms.
-	if req.Bus != "" && !validDiskBuses[req.Bus] {
-		return fmt.Errorf("invalid bus %q (expected virtio, sata, scsi, ide or nvme)", req.Bus)
-	}
-	return nil
-}
-
-// ProbeDisk inspects a VM disk's underlying file, reporting its format,
-// allocated/virtual size, whether it already contains recognizable
-// data and, when libguestfs is installed and deep=1 is requested, which
-// OS/partitions it holds. Read-only: this never modifies the disk.
-func (h *Handler) ProbeDisk(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	dev := chi.URLParam(r, "dev")
-	var path string
-	if vm, err := h.compute.GetDomain(id); err == nil {
+	deleted, kept := []string{}, []string{}
+	if deleteDisks {
 		for _, d := range vm.Disks {
-			if d.Target == dev && d.Device != "cdrom" {
-				path = d.Source
-				break
+			if d.Device != "disk" || d.Source == "" {
+				continue
 			}
-		}
-	}
-	if path == "" {
-		jsonErr(w, http.StatusNotFound, "disk device not found")
-		return
-	}
-	safePath, err := h.validateDiskSourcePath(path)
-	if err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	path = safePath
-
-	deep := r.URL.Query().Get("deep") == "1"
-	if deep {
-		// Deep inspection boots a libguestfs appliance and can take tens
-		// of seconds; run it in a background job so the HTTP request does
-		// not block, and let the caller poll the job like any other.
-		inspector, ok := diskprobe.InspectorAvailable()
-		job := submitJob(jobOwner(r), "disk-probe", func() (any, error) {
-			cctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
-			defer cancel()
-			if !ok {
-				return diskprobe.Deep(cctx, path, ""), nil
+			vol := filepath.Base(d.Source)
+			if d.Pool == "" || d.Type == "block" {
+				kept = append(kept, d.Source)
+				continue
 			}
-			return diskprobe.Deep(cctx, path, inspector), nil
-		})
-		jsonResp(w, http.StatusAccepted, job)
-		return
-	}
-
-	res, err := diskprobe.Basic(r.Context(), path)
-	if err != nil {
-		jsonErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	jsonResp(w, http.StatusOK, res)
-}
-
-func (h *Handler) DeleteDisk(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	dev := chi.URLParam(r, "dev")
-	if err := h.compute.DetachDisk(id, dev); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.disk_detach", id, map[string]interface{}{"dev": dev}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "detached"})
-}
-
-func (h *Handler) UpdateDisk(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	dev := chi.URLParam(r, "dev")
-	var req struct {
-		Source string `json:"source"`
-	}
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if err := h.validateDiskSourceForCaller(r, req.Source); err != nil {
-		jsonErr(w, http.StatusForbidden, err.Error())
-		return
-	}
-	// Same attachment guard as CreateDisk: swapping a disk's source must
-	// not let the caller grab an image that belongs to another VM. Like
-	// CreateDisk, read-only media is exempt (sourceMayBeShared): swapping
-	// a cdrom's ISO — or pointing any device at a file in an ISO pool —
-	// must keep working while one ISO serves many VMs. If the domain
-	// cannot be read, device stays empty and only the pool-purpose half
-	// of the exemption applies.
-	device := ""
-	if vm, err := h.compute.GetDomain(id); err == nil {
-		for _, d := range vm.Disks {
-			if d.Target == dev {
-				device = d.Device
-				break
+			if err := h.compute.DeleteStorageVolume(d.Pool, vol); err != nil {
+				h.logError("remote_vm_disk_cleanup_skipped", err, vm.Name)
+				kept = append(kept, d.Source)
+				continue
 			}
+			deleted = append(deleted, d.Source)
 		}
 	}
-	if !h.sourceMayBeShared(device, req.Source) {
-		if err := h.checkSourceNotAttachedElsewhere(id, req.Source); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-	}
-	if err := h.compute.UpdateDiskSource(id, dev, req.Source); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	jsonResp(w, http.StatusOK, map[string]string{"status": "updated"})
-}
-
-// validDiskBuses is the same set the "Add Disk" dialog offers.
-var validDiskBuses = map[string]bool{"virtio": true, "sata": true, "scsi": true, "ide": true, "nvme": true}
-
-// validTPMVersions is the set of TPM versions the VM create/edit forms offer.
-var validTPMVersions = map[string]bool{"1.2": true, "2.0": true}
-
-// ChangeDiskBus switches an existing disk/cdrom to a different bus.
-// Bus can't be changed in place (it's baked into the device's target
-// naming and address), so this detaches and reattaches the same
-// source file on the new bus — see ChangeDiskBus in the libvirt
-// package for the mechanics.
-func (h *Handler) ChangeDiskBus(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	dev := chi.URLParam(r, "dev")
-	var req struct {
-		Bus string `json:"bus"`
-	}
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if !validDiskBuses[req.Bus] {
-		jsonErr(w, http.StatusBadRequest, "bus must be one of: virtio, sata, scsi, ide")
-		return
-	}
-	if err := h.compute.ChangeDiskBus(id, dev, req.Bus); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.disk_bus_change", id, map[string]interface{}{"dev": dev, "bus": req.Bus}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "updated"})
-}
-
-// Network interface handlers
-
-func (h *Handler) ListNetIfaces(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	vm, err := h.compute.GetDomain(id)
-	if err != nil {
-		jsonErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	jsonResp(w, http.StatusOK, vm.Networks)
-}
-
-func (h *Handler) CreateNetIface(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	var req models.AttachNetRequest
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.Network == "" {
-		jsonErr(w, http.StatusBadRequest, "network is required")
-		return
-	}
-	if req.VLANTag != nil && (*req.VLANTag < 1 || *req.VLANTag > 4094) {
-		jsonErr(w, http.StatusBadRequest, "vlan_tag must be between 1 and 4094")
-		return
-	}
-	if owner, role, _ := audit.FromRequest(r); role != models.RoleAdmin {
-		u, uerr := h.userStore.Get(owner)
-		if uerr != nil {
-			jsonErr(w, http.StatusUnauthorized, "user not found")
-			return
-		}
-		if err := assertNetworkAllowed(u, req.Network); err != nil {
-			jsonErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-	}
-	if err := h.compute.AttachNetworkIface(id, req); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.net_attach", id, map[string]interface{}{"network": req.Network}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "attached"})
-}
-
-func (h *Handler) DeleteNetIface(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	mac, err := url.PathUnescape(chi.URLParam(r, "mac"))
-	if err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid mac encoding")
-		return
-	}
-	if err := h.compute.DetachNetworkIface(id, mac); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.net_detach", id, map[string]interface{}{"mac": mac}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "detached"})
-}
-
-// Clone handler
-
-func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	var req models.CloneVMRequest
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if err := validateVMName(req.Name); err != nil {
-		jsonErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	// The clone's disks must land in a pool that holds disks. A clone of
-	// a container is routed to Incus, which owns its own pools, so only
-	// the KVM side is constrained here.
-	if src, serr := h.compute.GetDomain(id); serr != nil || !isContainerVM(src) {
-		if err := h.assertPoolPurpose(req.Pool, compute.PoolPurposeDisk); err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	// Quota: a clone counts against the source VM's owner (an admin
-	// cloning their own infra stays exempt). All checks stay synchronous
-	// so a quota/ACL violation fails fast with 4xx; only the actual
-	// (slow) clone runs in the background job.
-	owner, role, _ := audit.FromRequest(r)
-	if role != models.RoleAdmin {
-		if o := h.ownerOf(id); o != "" {
-			owner = o
-		}
-		// Estimate the clone's size from the source before cloning.
-		src, err := h.compute.GetDomain(id)
-		if err != nil {
-			// M-04: fail closed — a failed lookup used to skip quota/ACL
-			// entirely and let the clone through.
-			slog.Error("clone_quota_check_failed", "err", err, "src", id)
-			jsonErr(w, http.StatusServiceUnavailable, "cannot verify quota: "+err.Error())
-			return
-		}
-		diskGB := vmTotalDiskGB(src)
-		if err := h.checkQuota(owner, 1, int64(src.VCPUs), src.RAMMB, diskGB); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		clonePool := req.Pool
-		if clonePool == "" {
-			clonePool = h.defaultPool()
-		}
-		u, uerr := h.userStore.Get(owner)
-		if uerr != nil {
-			jsonErr(w, http.StatusUnauthorized, "user not found")
-			return
-		}
-		if err := assertPoolAllowed(u, clonePool); err != nil {
-			jsonErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-		if req.Network != "" {
-			if err := assertNetworkAllowed(u, req.Network); err != nil {
-				jsonErr(w, http.StatusForbidden, err.Error())
-				return
-			}
-		}
-		if err := h.checkDiskQuota(owner, map[string]int64{clonePool: diskGB}); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-	}
-	job := submitJob(jobOwner(r), "clone:"+req.Name, func() (any, error) {
-		vm, err := h.compute.CloneDomain(id, req)
-		if err != nil {
-			return nil, err
-		}
-		// The clone copies the source's metadata wholesale; a copy of a
-		// shared template must not come out shared with every user too.
-		notShared := false
-		upd := models.VMMetaUpdate{Shared: &notShared}
-		if owner != "" {
-			upd.OwnerID = &owner
-		}
-		_, _ = h.compute.UpdateVMMeta(vm.ID, upd)
-		h.audit.Log(auditFor(r, "vm.clone", id, map[string]interface{}{"new_id": vm.ID, "name": req.Name}))
-		return vm, nil
-	})
-	jsonResp(w, http.StatusAccepted, map[string]string{"job": job.ID})
-}
-
-// BatchCloneVM initiates parallel or batch cloning of a source VM into N replicas.
-func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	var req struct {
-		BaseName string `json:"base_name"`
-		Prefix   string `json:"prefix"`
-		Count    int    `json:"count"`
-		Pool     string `json:"pool"`
-		Network  string `json:"network"`
-		Linked   bool   `json:"linked"`
-		Start    int    `json:"start"` // default: 1
-	}
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.BaseName == "" && req.Prefix != "" {
-		req.BaseName = req.Prefix
-	}
-	req.BaseName = strings.TrimSpace(req.BaseName)
-	if req.BaseName == "" {
-		jsonErr(w, http.StatusBadRequest, "base_name is required")
-		return
-	}
-	if req.Count <= 0 || req.Count > 50 {
-		jsonErr(w, http.StatusBadRequest, "count must be between 1 and 50")
-		return
-	}
-	if req.Start <= 0 {
-		req.Start = 1
-	}
-
-	owner, role, ip := audit.FromRequest(r)
-	if role != models.RoleAdmin {
-		src, err := h.compute.GetDomain(id)
-		if err != nil {
-			jsonErr(w, http.StatusServiceUnavailable, "cannot verify quota: "+err.Error())
-			return
-		}
-		// ACL enforcement (upstream v0.1.9): batch clone used to bypass the
-		// pool/network restrictions applied to single clones, letting a
-		// restricted user land N copies into a pool they have no access to.
-		u, uerr := h.userStore.Get(owner)
-		if uerr != nil {
-			jsonErr(w, http.StatusUnauthorized, "user not found")
-			return
-		}
-		clonePool := req.Pool
-		if clonePool == "" {
-			clonePool = h.defaultPool()
-		}
-		if err := assertPoolAllowed(u, clonePool); err != nil {
-			jsonErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-		if req.Network != "" {
-			if err := assertNetworkAllowed(u, req.Network); err != nil {
-				jsonErr(w, http.StatusForbidden, err.Error())
-				return
-			}
-		}
-		if err := h.assertPoolPurpose(clonePool, compute.PoolPurposeDisk); err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		diskGB := vmTotalDiskGB(src)
-		totalDisk := diskGB * int64(req.Count)
-		if err := h.checkQuota(owner, int64(req.Count), int64(src.VCPUs)*int64(req.Count), src.RAMMB*int64(req.Count), totalDisk); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		if err := h.checkDiskQuota(owner, map[string]int64{clonePool: totalDisk}); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-	}
-
-	jOwner := jobOwner(r)
-	job := submitJob(jOwner, fmt.Sprintf("batch-clone:%s[%d]", req.BaseName, req.Count), func() (any, error) {
-		var cloned []models.VM
-		for i := 0; i < req.Count; i++ {
-			instanceName := fmt.Sprintf("%s-%02d", req.BaseName, req.Start+i)
-			cloneReq := models.CloneVMRequest{
-				Name:    instanceName,
-				Pool:    req.Pool,
-				Network: req.Network,
-				Linked:  req.Linked,
-			}
-			vm, err := h.compute.CloneDomain(id, cloneReq)
-			if err != nil {
-				return cloned, fmt.Errorf("failed creating %s: %w", instanceName, err)
-			}
-			notShared := false
-			upd := models.VMMetaUpdate{Shared: &notShared}
-			if owner != "" {
-				upd.OwnerID = &owner
-			}
-			_, _ = h.compute.UpdateVMMeta(vm.ID, upd)
-			cloned = append(cloned, vm)
-		}
-		h.audit.Log(audit.Entry{
-			User:     owner,
-			Role:     role,
-			IP:       ip,
-			Action:   "vm.batch_clone",
-			Resource: id,
-			Detail:   map[string]interface{}{"count": req.Count, "base_name": req.BaseName},
-		})
-		return cloned, nil
-	})
-
-	jsonResp(w, http.StatusAccepted, map[string]string{"job": job.ID})
-}
-
-func (h *Handler) GetBootDevice(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	device, err := h.compute.GetBootDevice(id)
-	if err != nil {
-		if errors.Is(err, compute.ErrNotImplemented) {
-			jsonResp(w, http.StatusOK, map[string]string{"boot_device": ""})
-			return
-		}
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	jsonResp(w, http.StatusOK, map[string]string{"boot_device": device})
-}
-
-// GetVMLogs returns the trailing lines of the VM's hypervisor / guest log.
-func (h *Handler) GetVMLogs(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	lines := 200
-	if l := r.URL.Query().Get("lines"); l != "" {
-		if n, err := strconv.Atoi(l); err == nil && n > 0 {
-			lines = n
-		}
-	}
-	logs, err := h.compute.GetDomainLog(id, lines)
-	if err != nil {
-		h.vmActionErr(w, err, nil)
-		return
-	}
-	jsonResp(w, http.StatusOK, map[string]string{"logs": logs})
-}
-
-func (h *Handler) SetBootDevice(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	var req struct {
-		Device string `json:"device"`
-	}
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.Device == "" {
-		jsonErr(w, http.StatusBadRequest, "device is required")
-		return
-	}
-	if req.Device != "disk" && req.Device != "hd" && req.Device != "cdrom" && req.Device != "network" {
-		jsonErr(w, http.StatusBadRequest, "device must be one of: disk, hd, cdrom, network")
-		return
-	}
-	if err := h.compute.SetBootDevice(id, req.Device); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.boot_set", id, map[string]interface{}{"device": req.Device}))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "boot device updated"})
-}
-
-// GetAutostart returns the libvirtd autostart flag for a VM.
-func (h *Handler) GetAutostart(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	enabled, err := h.compute.GetDomainAutostart(id)
-	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	jsonResp(w, http.StatusOK, map[string]bool{"autostart": enabled})
+	h.audit.Log(auditFor(r, "vm.delete", id, map[string]interface{}{"disks_deleted": deleted, "disks_kept": kept}))
+	jsonResp(w, http.StatusOK, map[string]any{"status": "deleted", "disks_deleted": deleted, "disks_kept": kept})
 }
 
 // ListIncusProfiles returns the profile names available on the Incus
@@ -1541,814 +1552,8 @@ func (h *Handler) ListIncusImages(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// SetAutostart toggles the libvirtd autostart flag for a VM.
-func (h *Handler) SetAutostart(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	var req struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if err := h.compute.SetDomainAutostart(id, req.Enabled); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.autostart_set", id, map[string]interface{}{"enabled": req.Enabled}))
-	jsonResp(w, http.StatusOK, map[string]bool{"autostart": req.Enabled})
-}
-
-// ResizeDomainDisk grows the underlying file of a VM disk.
-func (h *Handler) ResizeDomainDisk(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	dev := chi.URLParam(r, "dev")
-	var req struct {
-		SizeGB int64 `json:"size_gb"`
-	}
-	if err := decodeBody(r, &req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if req.SizeGB <= 0 {
-		jsonErr(w, http.StatusBadRequest, "size_gb must be positive")
-		return
-	}
-	// Quota: growing a disk counts against its owner, against both the
-	// global disk cap and this disk's pool cap. We use the resized
-	// disk's actual current size/pool (not the VM's first-disk figure).
-	if owner := h.ownerOf(id); owner != "" {
-		if u, gerr := h.userStore.Get(owner); gerr == nil && u.Role != models.RoleAdmin {
-			cur, err := h.compute.GetDomain(id)
-			if err != nil {
-				// M-04: fail closed on growth — a failed lookup used to
-				// skip the disk-cap check silently.
-				slog.Error("disk_resize_quota_check_failed", "err", err, "vm", id)
-				jsonErr(w, http.StatusServiceUnavailable, "cannot verify quota: "+err.Error())
-				return
-			}
-			{
-				pool := h.defaultPool()
-				curSize := cur.DiskGB
-				for _, d := range cur.Disks {
-					if d.Target == dev {
-						pool = d.Pool
-						curSize = d.SizeGB
-						break
-					}
-				}
-				if req.SizeGB > curSize {
-					delta := req.SizeGB - curSize
-					if err := h.checkDiskQuota(owner, map[string]int64{pool: delta}); err != nil {
-						jsonErr(w, http.StatusConflict, err.Error())
-						return
-					}
-				}
-			}
-		}
-	}
-	newBytes, err := h.compute.ResizeDomainDisk(r.Context(), id, dev, req.SizeGB)
-	if err != nil {
-		jsonErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	h.audit.Log(auditFor(r, "vm.disk_resize", id, map[string]interface{}{"dev": dev, "size_gb": req.SizeGB}))
-	jsonResp(w, http.StatusOK, map[string]interface{}{
-		"status":     "resized",
-		"dev":        dev,
-		"size_gb":    req.SizeGB,
-		"size_bytes": newBytes,
-	})
-}
-
-// ExportVM streams a .tar.gz backup of the VM (XML + disk images) directly
-// to the HTTP response. No temp file is created on disk: a goroutine writes
-// the tar+gzip stream to an io.Pipe and the handler copies that pipe to
-// the response writer. The download starts as soon as the first bytes
-// are produced, and works for arbitrarily large disks without using
-// extra disk space.
-// ExportVM streams a backup of the VM to the client. The format
-// depends on query parameters:
-//
-//	?format=ova&target=vmware  -> .ova with VMDK (VirtualBox/VMware compatible)
-//	?format=ova&target=libvirt -> .ova with qcow2 (Proxmox/libvirt/GNOME Boxes)
-//	?format=backup (default)   -> WebKVM backup (zstd compressed by default)
-//	?compress=1                -> (backup only) re-pack disks with qemu-img -c
-//	?legacy=gzip               -> (backup only) use gzip instead of zstd
-//
-// Content-Length is set so the browser can show a progress bar; the
-// estimate is the upper bound on the output size.
-func (h *Handler) ExportVM(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	vm, err := h.compute.GetDomain(id)
-	if err != nil {
-		jsonErr(w, http.StatusNotFound, err.Error())
-		return
-	}
-	if vm.State == models.VMStateRunning && vm.Hypervisor != "incus" {
-		jsonErr(w, http.StatusConflict, "VM must be shut off before exporting")
-		return
-	}
-
-	// Pre-flight: verify we can read every disk file before we
-	// commit to a streaming response. Without this, a permission
-	// error on a single disk surfaces inside the streaming
-	// goroutine (after the headers are already sent) and the
-	// client receives a truncated download with HTTP 200 instead
-	// of a clean 500 with an actionable error. LXD containers have no
-	// local disk files to pre-flight (their export is streamed natively
-	// by the daemon, even while running).
-	if vm.Hypervisor != "incus" {
-		if err := h.compute.ValidateDomainDisks(id); err != nil {
-			jsonErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-
-	format := strings.ToLower(r.URL.Query().Get("format"))
-	target := strings.ToLower(r.URL.Query().Get("target"))
-	if format == "" {
-		format = "backup"
-	}
-
-	switch format {
-	case "ova":
-		h.exportOVA(w, r, id, target)
-	case "backup":
-		h.exportBackup(w, r, id)
-	case "proxmox":
-		// Proxmox vzdump LXC format — only valid for Incus containers.
-		if vm.Hypervisor != "incus" {
-			jsonErr(w, http.StatusBadRequest, "format=proxmox is only available for Incus containers")
-			return
-		}
-		h.exportProxmox(w, r, id, vm.Name)
-	default:
-		jsonErr(w, http.StatusBadRequest, "format must be 'ova', 'backup', or 'proxmox'")
-	}
-}
-
-func (h *Handler) exportBackup(w http.ResponseWriter, r *http.Request, id string) {
-	repack := r.URL.Query().Get("compress") == "1"
-	compress := strings.ToLower(r.URL.Query().Get("legacy"))
-	if compress == "" {
-		compress = "zstd"
-	}
-	zstdLevel := 19
-	if v := r.URL.Query().Get("zstdlevel"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 22 {
-			zstdLevel = n
-		}
-	}
-
-	// No Content-Length: the response is zstd-compressed and the
-	// compressed size is not known until the stream is produced.
-	// Chunked transfer encoding lets the browser accept the bytes
-	// as they arrive without expecting a specific total.
-
-	ext := "tar.zst"
-	contentType := "application/zstd"
-	if compress == "gzip" {
-		ext = "tar.gz"
-		contentType = "application/gzip"
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.%s"`, id, ext))
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	opts := compute.ExportBackupOptions{
-		Compress:    compress,
-		ZstdLevel:   zstdLevel,
-		RepackDisks: repack,
-	}
-	h.streamLibvirtWrite(w, r, func(pw io.Writer) error {
-		_, err := h.compute.ExportDomain(r.Context(), id, opts, pw)
-		return err
-	})
-}
-
-// exportProxmox streams a Proxmox-compatible vzdump LXC tar.zst for an
-// Incus container. The flow is:
-//  1. ExportDomain() streams the native Incus backup to a pipe.
-//  2. vzdump.ExportToProxmox() reads the Incus stream and re-encodes it
-//     as ./rootfs/... + ./etc/vzdump/pct.conf inside a tar.zst that
-//     Proxmox's `pct restore` can consume directly.
-//
-// Because ExportToProxmox buffers the whole Incus stream to a tmpfile
-// before conversion (needed to probe rootfs format), Content-Length
-// is not known up-front — we use chunked transfer like exportBackup.
-func (h *Handler) exportProxmox(w http.ResponseWriter, r *http.Request, id, name string) {
-	zstdLevel := 19
-	if v := r.URL.Query().Get("zstdlevel"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 22 {
-			zstdLevel = n
-		}
-	}
-
-	filename := vzdump.VzdumpFilename(name, time.Now())
-
-	// Pipe: ExportDomain → pr → ExportToProxmox → tmpfile
-	pr, pw2 := io.Pipe()
-	var exportErr error
-	go func() {
-		opts := compute.ExportBackupOptions{
-			Compress:  "",
-			ZstdLevel: 0,
-		}
-		_, exportErr = h.compute.ExportDomain(r.Context(), id, opts, pw2)
-		pw2.CloseWithError(exportErr)
-	}()
-
-	// Write to a tmpfile first so the zstd stream is fully terminated
-	// before we start sending bytes to the client.
-	tmpOut, tmpErr := os.CreateTemp("", "webkvm-export-*.tar.zst")
-	if tmpErr != nil {
-		jsonErr(w, http.StatusInternalServerError, "create tmpfile: "+tmpErr.Error())
-		return
-	}
-	tmpPath := tmpOut.Name()
-	defer os.Remove(tmpPath)
-	defer tmpOut.Close()
-
-	if err := vzdump.ExportToProxmox(pr, tmpOut, zstdLevel); err != nil {
-		slog.Error("exportProxmox: convert failed", "id", id, "err", err)
-		jsonErr(w, http.StatusInternalServerError, "export failed: "+err.Error())
-		return
-	}
-
-	// Flush and close the tmpfile so its size is final.
-	if err := tmpOut.Sync(); err != nil {
-		jsonErr(w, http.StatusInternalServerError, "sync tmpfile: "+err.Error())
-		return
-	}
-	tmpOut.Close()
-
-	// Now stream the complete file to the client.
-	tmpInfo, err := os.Stat(tmpPath)
-	if err != nil {
-		slog.Error("exportProxmox: stat tmpfile failed", "id", id, "err", err)
-		jsonErr(w, http.StatusInternalServerError, "stat tmpfile: "+err.Error())
-		return
-	}
-	srcF, err := os.Open(tmpPath)
-	if err != nil {
-		slog.Error("exportProxmox: open tmpfile failed", "id", id, "err", err)
-		jsonErr(w, http.StatusInternalServerError, "open tmpfile: "+err.Error())
-		return
-	}
-	defer srcF.Close()
-
-	w.Header().Set("Content-Type", "application/zstd")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-	w.Header().Set("Content-Length", strconv.FormatInt(tmpInfo.Size(), 10))
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	// Headers are sent: a copy failure (client gone, disk error) can
-	// only be logged, the truncated body is the client's signal.
-	if _, err := io.Copy(w, srcF); err != nil {
-		slog.Warn("exportProxmox: stream to client failed", "id", id, "err", err)
-	}
-}
-
-func (h *Handler) exportOVA(w http.ResponseWriter, r *http.Request, id, target string) {
-	var ovaTarget compute.OVATarget
-	switch target {
-	case "vmware", "":
-		ovaTarget = compute.OVATargetVMware
-	case "libvirt":
-		ovaTarget = compute.OVATargetLibvirt
-	default:
-		jsonErr(w, http.StatusBadRequest, "target must be 'vmware' or 'libvirt'")
-		return
-	}
-
-	zstdLevel := 19
-	if v := r.URL.Query().Get("zstdlevel"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 22 {
-			zstdLevel = n
-		}
-	}
-
-	// No Content-Length: the tar size is not known until qemu-img
-	// has produced the disk(s), and we stream as soon as the first
-	// bytes are ready. Omitting it makes both OVA targets use
-	// chunked transfer encoding.
-	w.Header().Set("Content-Type", "application/x-tar")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.%s.ova"`, id, ovaTarget))
-	w.Header().Set("X-Export-Target", string(ovaTarget))
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	opts := compute.OVAOptions{
-		Target:    ovaTarget,
-		Compress:  compute.OVACompressZstd,
-		ZstdLevel: zstdLevel,
-	}
-	h.streamLibvirtWrite(w, r, func(pw io.Writer) error {
-		return h.compute.ExportDomainOVA(r.Context(), id, opts, pw)
-	})
-}
-
-// streamLibvirtWrite is the shared chunked-streaming helper. It
-// starts the producer in a goroutine, pipes its output to the HTTP
-// response, and cancels the producer if the client disconnects.
-//
-// If the producer returns an error after the headers have been
-// committed (HTTP 200 already sent), the response is necessarily
-// truncated — we can't retroactively change the status code. In that
-// case we log the error prominently so the operator can investigate;
-// the client will see a short/invalid download and its decompressor
-// or archive reader will report the corruption.
-func (h *Handler) streamLibvirtWrite(w http.ResponseWriter, r *http.Request, producer func(io.Writer) error) {
-	flusher, _ := w.(http.Flusher)
-	pr, pw := io.Pipe()
-	errCh := make(chan error, 1)
-	go func() {
-		defer safego.Recover("vm_stream")
-		defer close(errCh)
-		defer pw.Close()
-		if err := producer(pw); err != nil {
-			_ = pw.CloseWithError(err)
-			errCh <- err
-			return
-		}
-		errCh <- nil
-	}()
-
-	buf := make([]byte, 64*1024)
-	for {
-		n, rerr := pr.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				// Client disconnected. Cancel the producer
-				// by closing the read side; the goroutine's
-				// next pw.Write will fail and it will exit.
-				_ = pr.CloseWithError(werr)
-				break
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if rerr != nil {
-			if rerr != io.EOF {
-				// Producer failed mid-stream. The response
-				// is already committed (200 + headers), so
-				// we can't change the status code. Log the
-				// error so the operator can investigate;
-				// the client will see a truncated download.
-				slog.Warn("export_stream_truncated", "err", rerr)
-			}
-			break
-		}
-	}
-	// Drain the error channel. If the producer reported an error,
-	// it's already been logged above; we just need to unblock the
-	// goroutine's defer close(errCh).
-	<-errCh
-}
-
-// ImportVM uploads a backup and creates a new VM from it. The
-// archive format is auto-detected: gzip legacy (.tar.gz), zstd
-// (.tar.zst, the new default), or OVA (.ova, OVF descriptor + VMDK
-// or qcow2 disks). For OVA uploads, the implementation delegates to
-// ImportOVA so the same flow covers both /import and /import-ova.
-func (h *Handler) ImportVM(w http.ResponseWriter, r *http.Request) {
-	h.importArchive(w, r, false)
-}
-
-// ImportOVA is the explicit OVA upload endpoint. It is a thin
-// wrapper around importArchive that requires OVA format.
-func (h *Handler) ImportOVA(w http.ResponseWriter, r *http.Request) {
-	h.importArchive(w, r, true)
-}
-
-func (h *Handler) importArchive(w http.ResponseWriter, r *http.Request, requireOVA bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, 100<<30)       // 100GB upload cap
-	if err := r.ParseMultipartForm(32 << 20); err != nil { // 32MB in-memory buffer before disk spill
-		jsonErr(w, http.StatusBadRequest, "invalid multipart: "+err.Error())
-		return
-	}
-	file, hdr, err := r.FormFile("file")
-	if err != nil {
-		jsonErr(w, http.StatusBadRequest, "file field required")
-		return
-	}
-	defer file.Close()
-
-	newName := strings.TrimSpace(r.FormValue("name"))
-	if newName != "" {
-		if err := validateVMName(newName); err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	pool := strings.TrimSpace(r.FormValue("pool"))
-	if pool == "" {
-		pool = config.DiskPoolName
-	}
-	// An import writes the archive's contents into pool. This one
-	// endpoint serves both worlds — a vzdump LXC becomes an Incus
-	// container, everything else a KVM VM — and the format is only
-	// known after the upload is parsed, so both natures are accepted
-	// here and the format-specific routing below narrows it further
-	// (containerPoolName remaps a mismatched pool for the LXC path).
-	// What is refused outright is a pool that holds neither: the ISO
-	// library and the backup/template shelves.
-	if err := h.assertPoolPurposeAny(pool,
-		compute.PoolPurposeDisk, compute.PoolPurposeContainer); err != nil {
-		jsonErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// Optional overrides passed through to the importer. All are
-	// optional: an empty/zero field keeps the archive's value. Both
-	// name and network are validated against the same libvirt-safe
-	// charset as a normal VM name: they are spliced into the domain
-	// XML by the importer, and an unvalidated value there is an XML/
-	// QEMU-argument injection vector (e.g. breaking out of a <name> or
-	// <source network='...'/> element).
-	network := strings.TrimSpace(r.FormValue("network"))
-	if network != "" {
-		if err := validateVMName(network); err != nil {
-			jsonErr(w, http.StatusBadRequest, "invalid network: "+err.Error())
-			return
-		}
-	}
-	importOpts := compute.ImportOpts{
-		Admin:   h.mediaScope(r).Admin,
-		Network: network,
-	}
-	if v := r.FormValue("vcpus"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			importOpts.VCPUs = n
-		}
-	}
-	if v := r.FormValue("ram_mb"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			importOpts.RAMMB = n
-		}
-	}
-	if v := r.FormValue("autostart"); v != "" {
-		b := v == "true" || v == "1"
-		importOpts.Autostart = &b
-	}
-
-	// Quota check (non-admins): estimate the import's footprint from
-	// the upload size and the requested overrides.
-	if owner, role, _ := audit.FromRequest(r); role != models.RoleAdmin {
-		vcpus := importOpts.VCPUs
-		if vcpus == 0 {
-			vcpus = 2
-		}
-		ram := importOpts.RAMMB
-		if ram == 0 {
-			ram = 2048
-		}
-		diskGB := bytesToGB(hdr.Size)
-		u, uerr := h.userStore.Get(owner)
-		if uerr != nil {
-			jsonErr(w, http.StatusUnauthorized, "user not found")
-			return
-		}
-		if err := assertPoolAllowed(u, pool); err != nil {
-			jsonErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-		if err := h.checkQuota(owner, 1, int64(vcpus), int64(ram), diskGB); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		if err := h.checkDiskQuota(owner, map[string]int64{pool: diskGB}); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-	}
-
-	// Log the import attempt up front. The handler can take many
-	// minutes for multi-GB disks, and a crash mid-import would
-	// otherwise leave no trace in the audit log (vm.create only
-	// fires on success).
-	h.audit.Log(auditFor(r, "vm.import", "pending", map[string]interface{}{
-		"action":     "start",
-		"filename":   hdr.Filename,
-		"size_bytes": hdr.Size,
-		"pool":       pool,
-		"name":       newName,
-		"ova":        requireOVA,
-	}))
-
-	// Resolve the pool path early so we can stream the upload
-	// straight into the pool directory instead of /tmp. This is
-	// important because /tmp is often a small tmpfs and large
-	// uploads (OVA/WebKVM backups of multi-GB disks) can fill it
-	// up, causing the import to abort with a network error.
-	if strings.Contains(pool, "..") {
-		jsonErr(w, http.StatusBadRequest, "invalid pool: traversal not allowed")
-		return
-	}
-	poolPath, err := h.compute.GetPoolPath(pool)
-	if err != nil {
-		h.audit.Log(auditFor(r, "vm.import_failed", "unknown", map[string]interface{}{
-			"filename": hdr.Filename,
-			"error":    "resolve pool path: " + err.Error(),
-		}))
-		jsonErr(w, http.StatusInternalServerError, "resolve pool path: "+err.Error())
-		return
-	}
-	if strings.Contains(poolPath, "..") {
-		jsonErr(w, http.StatusBadRequest, "invalid pool path: traversal not allowed")
-		return
-	}
-
-	// Write the upload to a .tmp file inside the destination pool.
-	// The .tmp extension makes it obvious that the file is partial
-	// and should be ignored by libvirt until the import finishes.
-	tmp, err := os.CreateTemp(poolPath, "webkvm-import-*.tmp")
-	if err != nil {
-		h.audit.Log(auditFor(r, "vm.import_failed", "unknown", map[string]interface{}{
-			"filename": hdr.Filename,
-			"error":    "create temp file: " + err.Error(),
-		}))
-		jsonErr(w, http.StatusInternalServerError, "create temp file in pool: "+err.Error())
-		return
-	}
-	tmpPath := tmp.Name()
-	defer tmp.Close()
-	defer os.Remove(tmpPath)
-
-	if _, err := io.Copy(tmp, file); err != nil {
-		h.audit.Log(auditFor(r, "vm.import_failed", "unknown", map[string]interface{}{
-			"filename": hdr.Filename,
-			"error":    "save upload: " + err.Error(),
-		}))
-		jsonErr(w, http.StatusInternalServerError, "save upload: "+err.Error())
-		return
-	}
-	if err := tmp.Sync(); err != nil {
-		h.audit.Log(auditFor(r, "vm.import_failed", "unknown", map[string]interface{}{
-			"filename": hdr.Filename,
-			"error":    "sync upload: " + err.Error(),
-		}))
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Close before passing to the importer so qemu-img can read it
-	// on platforms that disallow open-for-write/read concurrency.
-	if err := tmp.Close(); err != nil {
-		h.audit.Log(auditFor(r, "vm.import_failed", "unknown", map[string]interface{}{
-			"filename": hdr.Filename,
-			"error":    "close upload: " + err.Error(),
-		}))
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	// A vzdump LXC upload becomes an Incus container whose root lands in
-	// containerPoolName(pool), not in pool (which only staged the upload
-	// above). The format is only knowable now that the bytes are on
-	// disk, so this is the earliest point the real target can be
-	// authorised — still before anything reaches it: the staging file is
-	// removed by the deferred cleanup on every refusal below. Pinning
-	// pool to the resolved container pool makes importLocalArchive's own
-	// containerPoolName(pool) return that exact pool, so the ACL/quota
-	// check, the import and the post-import re-check all name one pool.
-	isLXCImport := false
-	if !requireOVA {
-		if ok, _ := vzdump.IsVzdumpLXC(tmpPath); ok {
-			isLXCImport = true
-			ctPool := h.containerPoolName(pool)
-			if owner, role, _ := audit.FromRequest(r); role != models.RoleAdmin {
-				if ctPool == "" {
-					// Fail closed: letting Incus pick from its profile
-					// would bypass the pool ACL and per-pool quota.
-					jsonErr(w, http.StatusServiceUnavailable, "cannot resolve a default container storage pool; specify one explicitly")
-					return
-				}
-				u, uerr := h.userStore.Get(owner)
-				if uerr != nil {
-					jsonErr(w, http.StatusUnauthorized, "user not found")
-					return
-				}
-				if err := assertPoolAllowed(u, ctPool); err != nil {
-					jsonErr(w, http.StatusForbidden, err.Error())
-					return
-				}
-				if err := h.checkDiskQuota(owner, map[string]int64{ctPool: bytesToGB(hdr.Size)}); err != nil {
-					jsonErr(w, http.StatusConflict, err.Error())
-					return
-				}
-			}
-			if ctPool != "" {
-				pool = ctPool
-			}
-		}
-	}
-
-	uuid, resolvedName, warnings, format, err := h.importLocalArchive(tmpPath, hdr.Filename, hdr.Size, newName, pool, requireOVA, importOpts)
-	if err != nil {
-		h.audit.Log(auditFor(r, "vm.import_failed", "unknown", map[string]interface{}{
-			"filename": hdr.Filename,
-			"error":    err.Error(),
-		}))
-		if errors.Is(err, compute.ErrForbidden) {
-			jsonErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Assign the importing user as the owner for quota accounting, and
-	// drop any Shared flag the archive's own metadata carried (see
-	// importedMetaUpdate) in the same update.
-	owner, _, _ := audit.FromRequest(r)
-	if _, merr := h.compute.UpdateVMMeta(uuid, importedMetaUpdate(owner)); merr != nil {
-		slog.Warn("import_meta_reset_failed", "id", uuid, "err", merr)
-	}
-	if owner != "" {
-
-		// V13-DATA-01 (anti-TOCTOU): quota was checked against the
-		// *declared* import size before streaming. Re-check against the
-		// REAL on-disk footprint of the materialized disk; on exceed,
-		// delete the just-imported VM and its disk and fail the request
-		// (no orphan, no silent over-quota import).
-		//
-		// A container has no libvirt volume to measure (Incus exposes
-		// no GetStorageVolume and its root disk has no Source path, so
-		// the volume re-check below always failed and rolled back every
-		// quota'd LXC import). Its root is already counted in the
-		// owner's usage now that OwnerID is set, so the re-check is a
-		// pure current-usage check on the real container pool.
-		if isLXCImport {
-			if rerr := h.checkDiskQuota(owner, nil); rerr != nil {
-				_ = h.compute.DeleteDomain(uuid)
-				h.audit.Log(auditFor(r, "vm.import_quota_rollback", uuid, map[string]interface{}{
-					"name": resolvedName, "pool": pool, "error": rerr.Error(),
-				}))
-				jsonErr(w, http.StatusConflict, "Cuota excedida tras la importación del disco. Recursos limpiados por seguridad.")
-				return
-			}
-		} else if imported, gerr := h.compute.GetDomain(uuid); gerr == nil && len(imported.Disks) > 0 {
-			vol := filepath.Base(imported.Disks[0].Source)
-			if rerr := h.recheckDiskQuota(owner, pool, vol); rerr != nil {
-				_ = h.compute.DeleteDomain(uuid)
-				if imported.Name != "" {
-					// Exact basenames: the name-prefix sweep alone misses
-					// disks not named after the VM (e.g. base-* images).
-					var diskNames []string
-					for _, d := range imported.Disks {
-						if d.Source != "" {
-							diskNames = append(diskNames, filepath.Base(d.Source))
-						}
-					}
-					_, _, _ = h.compute.DeleteVMDiskFiles(imported.Name, diskNames...)
-				}
-				h.audit.Log(auditFor(r, "vm.import_quota_rollback", uuid, map[string]interface{}{
-					"name": imported.Name, "volume": vol, "error": rerr.Error(),
-				}))
-				jsonErr(w, http.StatusConflict, "Cuota excedida tras la importación del disco. Recursos limpiados por seguridad.")
-				return
-			}
-		}
-	}
-
-	h.audit.Log(auditFor(r, "vm.import", uuid, map[string]interface{}{
-		"action":     "done",
-		"filename":   hdr.Filename,
-		"name":       resolvedName,
-		"size_bytes": hdr.Size,
-		"warnings":   len(warnings),
-	}))
-	resp := map[string]any{
-		"status":         "imported",
-		"id":             uuid,
-		"name":           resolvedName,
-		"requested_name": newName,
-		"filename":       hdr.Filename,
-		"format":         format,
-	}
-	if len(warnings) > 0 {
-		resp["warnings"] = warnings
-	}
-	jsonResp(w, http.StatusCreated, resp)
-}
-
-// importLocalArchive is the core "import a VM from a local
-// archive" routine, shared between the multipart upload path
-// (POST /api/vms/import, /api/vms/import-ova) and the restore
-// path (POST /api/backup/targets/{id}/restore-as-vm).
-//
-// The caller is responsible for putting the bytes at
-// sourcePath — multipart handlers stream the upload to a
-// tmpfile in the pool first; restore handlers pass the path
-// of an existing backup file on the target's directory.
-//
-// The sniff-then-delegate logic (gzip/zstd/none detection,
-// OVA vs WebKVM branch) lives here so both entry points stay
-// in lock-step. The audit logging stays in the caller
-// because the audit event names differ ("vm.import" vs
-// "vm.restore").
-func (h *Handler) importLocalArchive(sourcePath, sourceFilename string, sourceSize int64, newName, pool string, requireOVA bool, opts compute.ImportOpts) (uuid, resolvedName string, warnings []string, format string, err error) {
-	f, err := os.Open(sourcePath)
-	if err != nil {
-		return "", "", nil, "", fmt.Errorf("open source: %w", err)
-	}
-	defer f.Close()
-
-	// Sniff the first 4 bytes to detect the compression format
-	// (gzip/zstd/none). OVA is the *container* format — its inner
-	// content is the same tar/zstd structure as a WebKVM backup.
-	// We distinguish them by the requireOVA flag (which means
-	// the caller explicitly asked for OVA processing).
-	br := bufio.NewReader(f)
-	head, _ := br.Peek(4)
-
-	isGzip := len(head) >= 2 && head[0] == 0x1f && head[1] == 0x8b
-	isZstd := len(head) >= 4 && head[0] == 0x28 && head[1] == 0xb5 && head[2] == 0x2f && head[3] == 0xfd
-
-	isOVA := requireOVA
-	if isOVA {
-		// OVA files are tar archives; they may be compressed
-		// (gzip/zstd) or not. We pick the suffix accordingly.
-		format = ".ova"
-	} else {
-		switch {
-		case isGzip:
-			format = ".tar.gz"
-		case isZstd:
-			format = ".tar.zst"
-		default:
-			format = ".bin"
-		}
-	}
-
-	// Detect Proxmox vzdump LXC format: a tar (gzip/zstd/plain) whose
-	// structure contains ./rootfs/ + ./etc/vzdump/pct.conf.
-	// We probe the file independently from the format switch above so the
-	// magic-byte check (isGzip/isZstd) is not disturbed.
-	// NOTE: plain (uncompressed) vzdump tars must also be detected here —
-	// e.g. vzdump-lxc-101-2026_01_01-00_00_00.tar without any compression.
-	isVzdumpLXC := false
-	if !isOVA {
-		if ok, _ := vzdump.IsVzdumpLXC(sourcePath); ok {
-			isVzdumpLXC = true
-			format = ".tar.zst" // we always emit zstd on the import side
-		}
-	}
-
-	switch {
-	case isOVA:
-		uuid, resolvedName, err = h.compute.ImportOVA(sourcePath, newName, pool)
-
-	case isVzdumpLXC:
-		// Convert Proxmox vzdump LXC → Incus backup tar, then import.
-		convDest, cerr := os.CreateTemp("", "webkvm-vzdump-conv-*.tar")
-		if cerr != nil {
-			return "", "", nil, format, fmt.Errorf("vzdump conv tmpfile: %w", cerr)
-		}
-		convPath := convDest.Name()
-		convDest.Close()
-		defer os.Remove(convPath)
-
-		// A vzdump LXC becomes an Incus container, so the pool written
-		// into the generated backup.yaml must be an Incus pool. The
-		// caller's choice is a libvirt disk pool by default, which
-		// names nothing Incus knows; passing it through would embed a
-		// bogus pool in the archive.
-		ctPool := h.containerPoolName(pool)
-		if cerr := vzdump.ImportFromProxmox(sourcePath, convPath, newName, ctPool); cerr != nil {
-			return "", "", nil, format, fmt.Errorf("vzdump convert: %w", cerr)
-		}
-		opts.GeneratedConfig = true // backup.yaml was built by vzdump.ImportFromProxmox
-		uuid, resolvedName, warnings, err = h.compute.ImportDomain(convPath, newName, ctPool, opts)
-
-	default:
-		uuid, resolvedName, warnings, err = h.compute.ImportDomain(sourcePath, newName, pool, opts)
-	}
-	if err != nil {
-		return "", "", nil, format, err
-	}
-	_ = sourceFilename // reserved for future audit enrichment
-	_ = sourceSize     // reserved for future audit enrichment
-	return uuid, resolvedName, warnings, format, nil
-}
-
-// importedMetaUpdate is the metadata update applied to every domain
-// defined from a user-supplied archive (upload import, restore-as-VM).
-// The archive's domain.xml <metadata> is kept verbatim by the import, so
-// it can claim any webkvm flag; Shared is admin-only and grants every
-// user the right to instantiate the VM as a template, so it is always
-// cleared here (an admin re-shares explicitly). The importing user, when
-// known, becomes the owner in the same update.
-func importedMetaUpdate(owner string) models.VMMetaUpdate {
-	notShared := false
-	upd := models.VMMetaUpdate{Shared: &notShared}
-	if owner != "" {
-		upd.OwnerID = &owner
-	}
-	return upd
-}
+// validTPMVersions is the set of TPM versions the VM create/edit forms offer.
+var validTPMVersions = map[string]bool{"1.2": true, "2.0": true}
 
 // validVMNameRE matches libvirt-safe VM names: alphanumeric, dots,
 // hyphens, underscores, 1-64 chars.
@@ -2362,4 +1567,59 @@ func validateVMName(name string) error {
 		return fmt.Errorf("invalid VM name: must be 1-64 characters, alphanumeric, dots, hyphens, or underscores")
 	}
 	return nil
+}
+
+// vmUpdateAudit builds the audit detail for a VM update: the name and type of
+// the instance plus the fields the request touched, with their old values when
+// the pre-update snapshot could be read. The row used to carry detail=nil, so
+// "what changed on which VM" was unrecoverable from the trail.
+func vmUpdateAudit(after, before models.VM, req models.UpdateVMRequest) map[string]interface{} {
+	detail := map[string]interface{}{"name": after.Name}
+	if after.Type != "" {
+		detail["type"] = after.Type
+	}
+	haveBefore := before.ID != ""
+	changes := map[string]interface{}{}
+	add := func(field string, from, to interface{}) {
+		if !haveBefore {
+			from = nil
+		}
+		changes[field] = map[string]interface{}{"from": from, "to": to}
+	}
+	// shortcut: only the fields the settings editor exposes are diffed; add
+	// the rest when they get their own UI.
+	if req.Name != nil && *req.Name != before.Name {
+		add("name", before.Name, *req.Name)
+	}
+	if req.VCPUs != nil && *req.VCPUs != before.VCPUs {
+		add("vcpus", before.VCPUs, *req.VCPUs)
+	}
+	if req.RAMMB != nil && *req.RAMMB != before.RAMMB {
+		add("ram_mb", before.RAMMB, *req.RAMMB)
+	}
+	if req.DiskGB != nil && *req.DiskGB != before.DiskGB {
+		add("disk_gb", before.DiskGB, *req.DiskGB)
+	}
+	if req.OSType != nil && *req.OSType != before.OSType {
+		add("os_type", before.OSType, *req.OSType)
+	}
+	if req.OSVersion != nil && *req.OSVersion != before.OSVersion {
+		add("os_version", before.OSVersion, *req.OSVersion)
+	}
+	if req.Chipset != nil && *req.Chipset != before.Chipset {
+		add("chipset", before.Chipset, *req.Chipset)
+	}
+	if req.SecureBoot != nil && *req.SecureBoot != before.SecureBoot {
+		add("secure_boot", before.SecureBoot, *req.SecureBoot)
+	}
+	if req.TPMEnabled != nil && *req.TPMEnabled != before.TPMEnabled {
+		add("tpm_enabled", before.TPMEnabled, *req.TPMEnabled)
+	}
+	if req.RawIDMap != nil && *req.RawIDMap != before.RawIDMap {
+		add("raw_idmap", before.RawIDMap, *req.RawIDMap)
+	}
+	if len(changes) > 0 {
+		detail["changes"] = changes
+	}
+	return detail
 }

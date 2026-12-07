@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"webkvm/internal/audit"
 	"webkvm/internal/compute"
 	"webkvm/internal/models"
+	"webkvm/internal/volumes"
 )
 
 // Moving storage between pools.
@@ -199,6 +201,29 @@ func (h *Handler) MoveVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A disk carries no owner metadata: only a VM attachment can prove the
+	// caller may move it, so a detached disk or the shared base image is
+	// admin-only (WK-02 containment). Copying leaves the source in place, so
+	// only a real move has to prove nothing still backs onto it.
+	if kind == "disk" {
+		ok, err := h.requireVolumeAccess(r, srcPool, volName)
+		if err != nil {
+			if errors.Is(err, compute.ErrVolumeNotFound) {
+				jsonErr(w, http.StatusNotFound, err.Error())
+			} else {
+				jsonErr(w, http.StatusBadGateway, "could not verify volume attachments")
+			}
+			return
+		}
+		if !ok {
+			jsonErr(w, http.StatusForbidden, "access denied: the volume belongs to another user, or it is not attached to a VM you can access")
+			return
+		}
+		if !req.Copy && h.assertNoBackingDependents(w, fmt.Sprintf("volume %s/%s", srcPool, volName), srcPool, volName) {
+			return
+		}
+	}
+
 	// An ISO belongs in an ISO pool and a disk in a disk pool. Mixing
 	// them is exactly the kind of silent misfiling this whole feature
 	// exists to avoid.
@@ -242,6 +267,11 @@ func (h *Handler) MoveVolume(w http.ResponseWriter, r *http.Request) {
 	job := submitJobWithPool(
 		jobOwner(r), fmt.Sprintf("%s %s → %s", verb, volName, destPool), destPool,
 		func(progress func(float64, string)) (any, error) {
+			if isBaseImage {
+				imageID := strings.TrimSuffix(strings.TrimPrefix(volName, "base-"), ".qcow2")
+				release := h.acquireDeployLock("base-image:" + imageID)
+				defer release()
+			}
 			err := h.compute.MoveVolume(srcPool, volName, destPool, compute.MoveVolumeOpts{
 				Kind:       kind,
 				NewName:    req.NewName,
@@ -250,6 +280,27 @@ func (h *Handler) MoveVolume(w http.ResponseWriter, r *http.Request) {
 			})
 			if err != nil {
 				return nil, err
+			}
+			if h.volumeOwners != nil {
+				destName := volName
+				if req.NewName != "" {
+					destName = req.NewName
+				}
+				next := volumes.Owner{CreatedAt: time.Now().UTC()}
+				if req.Copy {
+					// A copy is a new volume made by the caller, even when
+					// the source was reachable through a group.
+					next.Owner = user
+				} else if prev, ok := h.volumeOwners.Get(srcPool, volName); ok {
+					next.Owner, next.Groups = prev.Owner, prev.Groups
+				}
+				if v, verr := h.compute.GetStorageVolume(destPool, destName); verr == nil {
+					next.Capacity = v.Capacity
+				}
+				_ = h.volumeOwners.Set(destPool, destName, next)
+				if !req.Copy {
+					_ = h.volumeOwners.Delete(srcPool, volName)
+				}
 			}
 			return map[string]any{"volume": volName, "pool": destPool, "copied": req.Copy}, nil
 		})

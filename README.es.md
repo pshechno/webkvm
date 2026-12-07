@@ -85,6 +85,28 @@ curl -fsSL https://raw.githubusercontent.com/Slaker19/webkvm/main/scripts/instal
 ```
 *(Consulta [docs/DOCKER.es.md](docs/DOCKER.es.md) para volúmenes y configuración detallada).*
 
+### Arch Linux
+
+**No hay paquete oficial de Arch.** Existe un paquete AUR `webkvm-bin` mantenido por un tercero, no por WebKVM; no lo controlamos ni lo auditamos, y puede ir por detrás de la release oficial. Prefiere el binario/tarball oficial de release, o revisa el `PKGBUILD` de AUR y verifica sus `sha256sums` contra la release de GitHub antes de instalarlo.
+
+WebKVM se instala en Arch con el instalador standalone. El paquete AUR instala solo WebKVM: el clustering (Incus, LINSTOR, Pacemaker, Corosync, SBD) es modular y no viene incluido. Consulta el [runbook de HA](docs/runbooks/HA-CLUSTER.es.md) y `scripts/install-ha-stack.sh`.
+
+### Soporte de distribuciones
+
+WebKVM funciona en Debian/Ubuntu, la familia Fedora/RHEL y Arch Linux.
+
+**La HA/clustering solo está validada en Ubuntu LTS.** Arch y Fedora tienen soporte comunitario y son experimentales para clustering: paquetes, versiones y actualizaciones rolling pueden romper el stack. Los clústeres deben ser homogéneos (una distribución, una versión de Incus); mezclar distribuciones no está soportado. Usa Arch/Fedora como nodos gestionados salvo que aceptes el riesgo.
+
+### Artefactos de la release oficial
+
+La [última versión estable](https://github.com/Slaker19/webkvm/releases/latest) ofrece binarios precompilados del servidor y la CLI para Linux amd64, paquetes `.deb` y `.rpm`, un tarball y el archivo `SHA256SUMS`.
+
+### Actualizar WebKVM
+
+- **Standalone (systemd):** revisa y confirma la actualización desde **Estado del sistema** (`/#/status`) cuando haya una versión estable más reciente. El actualizador verifica `SHA256SUMS`, conserva el binario anterior y comprueba el servicio después del reinicio.
+- **Instalación desde código:** usa **Recompilar desde el código** para seguir la rama remota configurada. **`.deb`, `.rpm` y Docker:** actualiza con el gestor de paquetes o descarga la nueva imagen, según corresponda.
+- **Alta disponibilidad:** sigue el [procedimiento de actualización y reversión](docs/runbooks/UPGRADE-ROLLBACK.es.md) para actualizar el clúster nodo por nodo. Para instalaciones standalone, consulta la [guía de instalación](docs/INSTALLATION.es.md).
+
 ---
 
 ## Características Principales
@@ -116,6 +138,29 @@ curl -fsSL https://raw.githubusercontent.com/Slaker19/webkvm/main/scripts/instal
 - **Tickets de WebSocket Efímeros**: Los WebSockets se autentican con tickets de un solo uso en RAM (TTL de 30s). Cero JWTs en URLs o historiales.
 - **Dialer Seguro Anti-SSRF**: Las descargas bloquean rangos privados, loopback y CGNAT, re-validando cada salto HTTP.
 - **Firewall con Auto-Rollback**: Las modificaciones del firewall incluyen un temporizador de confirmación de 30s para evitar bloqueos accidentales.
+- **Compatibilidad de snapshots con AppArmor**: en hosts con AppArmor, los dominios de WebKVM desactivan la etiqueta AppArmor por defecto (QEMU sigue como el usuario sin privilegios `libvirt-qemu` con DAC y seccomp) para evitar la regla de solo lectura de libvirt sobre el disco base del snapshot. Las VMs existentes se migran de forma diferida (lazy) en el siguiente arranque, reversión o borrado de snapshot sin requerir edición manual de XML. Define `WEBKVM_DISABLE_APPARMOR=0` para mantener AppArmor; SELinux no se ve afectado. Ver [SECURITY.md](SECURITY.md).
+
+### 7. Software RAID Nativo por Kernel y Pools de Almacenamiento
+- **Descubrimiento Instantáneo**: Lectura directa de sysfs del kernel (`/sys/block/md*/md`) sin sobrecarga de subprocesos.
+- **Ciclo de Vida Automatizado**: Formateo en 1 clic (ext4, xfs, btrfs), generación de unidades de montaje persistentes en systemd y aprovisionamiento automático de pools para WebKVM.
+- **Montaje No Destructivo**: Conexión de arrays RAID existentes conservando los datos intactos.
+- **Mantenimiento en Vivo**: Monitorización en tiempo real del progreso de sincronización, comprobación y verificación (scrub) en la interfaz.
+
+### 8. Tienda de Aplicaciones y Helper Scripts (+600 Appliances)
+- **Catálogo Ultrarrápido**: Ingesta streaming comprimida que indexa más de 600 scripts comunitarios de Proxmox/Incus en menos de 1 segundo.
+- **Despliegues Automáticos e Interactivos**: Creación desatendida en segundo plano o lanzador de instaladores TUI interactivos en la consola del host.
+
+### 9. Gestor de Hardware y Passthrough VFIO
+- **Diagnóstico IOMMU**: Comprobación en vivo de Intel VT-d / AMD-Vi y agrupación visual de la jerarquía de dispositivos por grupo IOMMU.
+- **Aislamiento Seguro**: Asignación a `vfio-pci` en 1 clic con reprobado y rollback automático si el enlace falla.
+
+### 10. Gestor de Actualizaciones del Sistema Operativo
+- **Soporte Multi-Distribución**: Actualizaciones integradas para APT (Debian/Ubuntu), DNF (RHEL/Fedora) y Pacman (Arch).
+- **Visibilidad de Seguridad**: Distintivos de avisos de seguridad, filtros por categoría (Seguridad, Normales, Retenidos) y detección de reinicio pendiente.
+- **Actualizador integrado de WebKVM:** Los administradores de instalaciones standalone pueden revisar y confirmar una versión estable desde **Estado del sistema**.
+
+### 11. Copias de seguridad y restauración
+- Programa copias completas y, en destinos locales KVM compatibles, también incrementales. La retención protege los archivos que necesitan las cadenas conservadas y detiene el borrado si no puede verificar sus dependencias. Consulta el [manual de usuario](docs/USAGE.es.md).
 
 ---
 
@@ -123,7 +168,7 @@ curl -fsSL https://raw.githubusercontent.com/Slaker19/webkvm/main/scripts/instal
 
 WebKVM incluye una herramienta de línea de comandos completa para administración por SSH y automatizaciones.
 
-Al ejecutarse como root en el servidor local, **se auto-autentica sin requerir tokens ni contraseñas**:
+Al ejecutarse como root en el servidor local, **se auto-autentica sin requerir tokens ni contraseñas** (autodetección del puerto y protocolo local vía `/opt/webkvm/config.json`):
 
 ```bash
 # Listar todas las máquinas virtuales y contenedores
@@ -137,6 +182,9 @@ webkvm-cli vms create --name alpine-ct --ram 512 --vcpus 1 --type container --im
 
 # Descargar una imagen cloud oficial
 webkvm-cli images pull-cloud ubuntu-24.04
+
+# Gestionar cuentas de usuario directamente desde la terminal
+webkvm-cli users update admin --password "ClaveSegura123!"
 
 # Salida estructurada en JSON para scripts con jq
 webkvm-cli --json vms list | jq '.[] | select(.state=="running") | .name'
@@ -158,6 +206,7 @@ webkvm-cli --json vms list | jq '.[] | select(.state=="running") | .name'
 | [**Arquitectura Interna (ARCHITECTURE.es.md)**](docs/ARCHITECTURE.es.md) | Detalles técnicos: bindings CGO, Incus driver y motor Svelte 5 embebido. |
 | [**Despliegue con Docker (DOCKER.es.md)**](docs/DOCKER.es.md) | El mismo binario en un contenedor: requisitos del host, montajes y la excepción de la autoactualización. |
 | [**Runbooks operativos**](docs/runbooks/RUNBOOKS.es.md) | Operación diaria, actualización y reversión, recuperación ante desastres y modelo de seguridad. |
+| [**Proceso de Release (RELEASING.es.md)**](docs/RELEASING.es.md) | Checklist para tags, assets, notas del AUR de terceros y el actualizador de la UI. |
 | [**Política de Seguridad (SECURITY.es.md)**](SECURITY.es.md) | Modelo de seguridad, mitigaciones SSRF y reporte de vulnerabilidades. |
 
 ---

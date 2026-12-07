@@ -507,17 +507,11 @@ func (h *Handler) VerifyBackup(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusNotFound, "target not found")
 		return
 	}
-	verifyTgt := t
-	verifyFilename := filename
-	record := h.backupStore.RecordVerification
 	go func() {
 		defer safego.Recover("backup_verify")
-		b, err := backupstore.VerifyBackup(verifyTgt, verifyFilename)
-		if err != nil {
-			_ = record(verifyTgt.ID, verifyFilename, "", false, err.Error())
-			return
+		if err := h.backupStore.VerifyAndRecordBackup(t, filename); err != nil {
+			slog.Warn("backup verification failed", "target", t.ID, "filename", filename, "err", err)
 		}
-		_ = record(verifyTgt.ID, verifyFilename, b.Sha256, true, "")
 	}()
 	jsonResp(w, http.StatusAccepted, map[string]any{"status": "verifying", "filename": filename})
 }
@@ -542,6 +536,38 @@ func (h *Handler) ReconcileBackupTarget(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	jsonResp(w, http.StatusOK, report)
+}
+
+// PruneBackupTarget runs the retention engine immediately on a target,
+// deleting old runs according to the target's RetentionPolicy.
+func (h *Handler) PruneBackupTarget(w http.ResponseWriter, r *http.Request) {
+	if h.backupStore == nil {
+		jsonErr(w, http.StatusServiceUnavailable, "backup store not initialized")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	tgt, ok := h.backupStore.GetTarget(id)
+	if !ok {
+		jsonErr(w, http.StatusNotFound, "target not found")
+		return
+	}
+	if !tgt.Retention.Enabled() {
+		jsonErr(w, http.StatusBadRequest, "no retention policy configured on this target")
+		return
+	}
+	removed, err := backupstore.ApplyRetention(h.backupStore, tgt)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, "retention error: "+err.Error())
+		return
+	}
+	h.audit.Log(auditFor(r, "backup.prune", id, map[string]interface{}{
+		"target":  tgt.Name,
+		"removed": removed,
+	}))
+	jsonResp(w, http.StatusOK, map[string]interface{}{
+		"status":  "pruned",
+		"removed": removed,
+	})
 }
 
 // ListBackupChains returns the incremental backup chains for a target.
@@ -587,6 +613,7 @@ func (h *Handler) DeleteBackupChain(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusNotFound, "target not found")
 		return
 	}
+	defer h.backupStore.LockTarget(tgt.ID)()
 	cs := backupstore.NewChainStore(h.cfg.DataDir, tgt.ID)
 
 	// Delete libvirt checkpoints first to release dirty bitmaps.
@@ -629,6 +656,15 @@ func (h *Handler) ListCheckpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vmID := chi.URLParam(r, "vmid")
+	// A missing VM would otherwise surface as a raw virsh failure below.
+	if _, err := h.compute.GetDomain(vmID); err != nil {
+		if isNotFoundError(err) {
+			jsonErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		jsonErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	names, err := h.backupRunner.ListCheckpoints(vmID)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, "list checkpoints: "+err.Error())
@@ -693,6 +729,9 @@ func (h *Handler) RestoreBackup(w http.ResponseWriter, r *http.Request) {
 	// a background job and the handler returns 202 immediately —
 	// the UI polls /api/backup/jobs and renders a live bar.
 	op := func(onProg func(int, string, map[string]any)) (backupstore.RestoreResult, error) {
+		if req.Checkpoint == "" {
+			defer h.backupStore.LockTarget(t.ID)()
+		}
 		switch {
 		case req.Checkpoint != "":
 			// Point-in-time restore: flatten the incremental chain
@@ -904,22 +943,21 @@ func (h *Handler) RestoreAsVM(w http.ResponseWriter, r *http.Request) {
 	}
 	sourcePath := filepath.Join(t.Path, req.Filename)
 	cleanup := func() {}
-	if t.Type == backupstore.TargetSFTP {
-		sp, sz, c, serr := backupstore.StageFileForRestore(t, req.Filename, h.cfg.DataDir)
-		if serr != nil {
-			jsonErr(w, http.StatusInternalServerError, "stage remote backup: "+serr.Error())
+	if t.Type == backupstore.TargetSFTP || t.Type == backupstore.TargetS3 {
+		staged, _, remove, err := backupstore.StageFileForRestore(t, req.Filename, h.cfg.DataDir)
+		if err != nil {
+			jsonErr(w, http.StatusInternalServerError, "stage remote backup: "+err.Error())
 			return
 		}
-		if c != nil {
-			cleanup = c
-		}
-		sourcePath = sp
-		_ = sz
+		sourcePath = staged
+		cleanup = remove
 	}
-	// NOTE: cleanup is NOT deferred here — for SFTP targets the staged
-	// file must remain on disk until the import goroutine finishes. The
-	// goroutine defers cleanup() itself and is the sole owner of the file
-	// from the moment the handler returns 202.
+	cleanupInHandler := true
+	defer func() {
+		if cleanupInHandler {
+			cleanup()
+		}
+	}()
 	fi, err := os.Stat(sourcePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1007,6 +1045,7 @@ func (h *Handler) RestoreAsVM(w http.ResponseWriter, r *http.Request) {
 		}))
 	}
 
+	cleanupInHandler = false
 	go func() {
 		defer safego.Recover("backup_import")
 		defer cleanup()
@@ -1021,10 +1060,18 @@ func (h *Handler) RestoreAsVM(w http.ResponseWriter, r *http.Request) {
 			j.StageVars = vars
 			_ = h.backupStore.UpdateJob(j)
 		}
-		uuid, resolvedName, warnings, format, ierr := h.importLocalArchive(
-			sourcePath, req.Filename, fi.Size(),
-			strings.TrimSpace(req.Name), req.Pool, false, opts,
-		)
+		var uuid, resolvedName string
+		var warnings []string
+		ierr := h.backupStore.CheckRestoreChecksum(t.ID, req.Filename, sourcePath)
+		if ierr == nil {
+			ierr = backupstore.CheckRestoreArchive(sourcePath, req.Filename)
+		}
+		if ierr == nil {
+			uuid, resolvedName, warnings, _, ierr = h.importLocalArchive(
+				sourcePath, req.Filename, fi.Size(),
+				strings.TrimSpace(req.Name), req.Pool, false, opts,
+			)
+		}
 		if ierr != nil {
 			j.Status = "error"
 			j.Error = ierr.Error()
@@ -1063,7 +1110,6 @@ func (h *Handler) RestoreAsVM(w http.ResponseWriter, r *http.Request) {
 				"warnings": len(warnings),
 			}))
 		}
-		_ = format
 	}()
 
 	jsonResp(w, http.StatusAccepted, map[string]any{
@@ -1169,7 +1215,7 @@ func (h *Handler) DeleteBackupRun(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusNotFound, "target not found")
 		return
 	}
-	removed, err := backupstore.DeleteBackupRun(t, suffix)
+	removed, err := h.backupStore.RemoveBackupRun(t, suffix)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1193,6 +1239,7 @@ func (h *Handler) DeleteBackupConfig(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusNotFound, "target not found")
 		return
 	}
+	defer h.backupStore.LockTarget(t.ID)()
 	if err := backupstore.DeleteBackupConfig(t); err != nil {
 		if os.IsNotExist(err) {
 			jsonErr(w, http.StatusNotFound, "config snapshot not found")
@@ -1207,12 +1254,7 @@ func (h *Handler) DeleteBackupConfig(w http.ResponseWriter, r *http.Request) {
 	jsonResp(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// DeleteBackupFile removes one archive from a target's path. This
-// is the only way an operator can clean up disk usage now: there
-// is no retention policy, no auto-prune, no scheduled cleanup.
-// The filename is matched against the runner's strict
-// webkvm-<host>-<UTC>.tar.gz pattern server-side so a request for
-// "../../etc/passwd" gets a 400, not a surprise deletion.
+// DeleteBackupFile removes one archive that is not part of an incremental chain.
 func (h *Handler) DeleteBackupFile(w http.ResponseWriter, r *http.Request) {
 	if h.backupStore == nil {
 		jsonErr(w, http.StatusServiceUnavailable, "backup store not initialized")
@@ -1229,7 +1271,7 @@ func (h *Handler) DeleteBackupFile(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusNotFound, "target not found")
 		return
 	}
-	if err := backupstore.DeleteBackupFile(t, filename); err != nil {
+	if err := h.backupStore.RemoveBackupFile(t, filename); err != nil {
 		// 404 for missing file is more useful to the UI than 500:
 		// the file may have been deleted from another tab, and
 		// the user just wants a quiet refresh.

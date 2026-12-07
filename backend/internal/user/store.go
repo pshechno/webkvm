@@ -216,6 +216,7 @@ func (s *Store) Create(req models.CreateUserRequest) (*models.User, error) {
 	u := &models.User{
 		Username:           req.Username,
 		PasswordHash:       string(hash),
+		OIDCSubject:        req.OIDCSubject,
 		Role:               role,
 		Email:              req.Email,
 		CreatedAt:          time.Now().UTC().Format(time.RFC3339),
@@ -754,7 +755,7 @@ var commonPasswordsRaw = mustReadDenylist()
 func mustReadDenylist() string {
 	b, err := commonPasswordsFS.ReadFile("common_passwords.txt")
 	if err != nil {
-		panic(fmt.Sprintf("embedded denylist missing: %v", err))
+		return ""
 	}
 	return string(b)
 }

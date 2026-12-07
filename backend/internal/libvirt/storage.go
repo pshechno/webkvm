@@ -183,9 +183,9 @@ func (c *Connector) CreateStoragePool(ctx context.Context, req models.CreatePool
 		return models.StoragePool{}, fmt.Errorf("create pool: %w", err)
 	}
 
-	// Custom pools must survive a libvirtd restart (upstream v0.1.11), or
-	// every ISO/disk in them becomes unreachable after the first reboot.
-	// Stored pools only; netfs mounts handled by libvirt follow the same rule.
+	// Custom pools must survive a libvirtd restart, or every ISO/disk in
+	// them becomes unreachable after the first reboot. Stored pools only;
+	// netfs mounts handled by libvirt follow the same rule.
 	if poolType == "dir" || poolType == "netfs" {
 		if err := pool.SetAutostart(true); err != nil {
 			slog.Warn("pool_autostart_failed", "pool", req.Name, "err", err)
@@ -688,6 +688,9 @@ func (c *Connector) ListStorageVolumes(poolName string) ([]models.StorageVolume,
 		// classification and return plain volumes.
 		vms = nil
 	}
+	// Listings are best effort. CreateDomain repeats the disk usage check
+	// and refuses reuse if it cannot complete the scan.
+	used, _ := c.diskSourcesInUse()
 
 	result := make([]models.StorageVolume, 0, len(vols))
 	for i := range vols {
@@ -706,6 +709,7 @@ func (c *Connector) ListStorageVolumes(poolName string) ([]models.StorageVolume,
 		if err != nil {
 			continue
 		}
+		v.InUse = used.contains(v)
 		result = append(result, v)
 	}
 	return result, nil
@@ -1036,8 +1040,8 @@ func (c *Connector) GetISOs(poolName string) ([]models.ISOScanResult, error) {
 	}
 	defer pool.Free()
 
-	// Refresh before listing (upstream v0.1.11): files written straight into
-	// the pool directory (curl uploads, external copies) are invisible to
+	// Refresh before listing: files written straight into the pool
+	// directory (curl uploads, external copies) are invisible to
 	// libvirt's cached volume registry until it rescans.
 	_ = pool.Refresh(0)
 
@@ -1140,13 +1144,29 @@ func (c *Connector) storagePoolToModel(pool *libvirt.StoragePool) (models.Storag
 		state = "active"
 	}
 
+	// libvirt reports the filesystem's allocation for a dir pool, so every
+	// dir pool on the same filesystem showed the same number (an empty ISO
+	// pool read as ~15 GB). Sum the volumes for dir pools instead.
+	allocated := safeUint64ToInt64(info.Allocation)
+	if pType == "dir" {
+		if vols, verr := pool.ListAllStorageVolumes(0); verr == nil {
+			var sum uint64
+			for _, v := range vols {
+				if vi, ierr := v.GetInfo(); ierr == nil {
+					sum += vi.Allocation
+				}
+			}
+			allocated = safeUint64ToInt64(sum)
+		}
+	}
+
 	return models.StoragePool{
 		Name:         name,
 		Type:         pType,
 		Path:         pPath,
 		Purpose:      c.poolPurpose(name),
 		Capacity:     safeUint64ToInt64(info.Capacity),
-		Allocated:    safeUint64ToInt64(info.Allocation),
+		Allocated:    allocated,
 		Available:    safeUint64ToInt64(info.Available),
 		State:        state,
 		Autostart:    autostart,

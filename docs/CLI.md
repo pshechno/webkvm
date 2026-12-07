@@ -67,6 +67,15 @@ webkvm-cli logout
 | `webkvm-cli status` | Health check (`GET /api/health`) — prints `status`, `data_dir` and whether libvirt is reachable. |
 | `webkvm-cli info` | Host summary (`GET /api/host`): CPU, memory, hypervisor and capabilities. |
 | `webkvm-cli restart` | Ask the backend to restart itself (`POST /api/system/restart`). Admin only. |
+| `webkvm-cli settings reboot` | Reboot the whole host machine (`POST /api/host/reboot`). Admin only. |
+
+## Host Updates (`updates`)
+
+| Command | What it does |
+|---------|--------------|
+| `webkvm-cli updates list` | List available host package updates (total, security, reboot-required). |
+| `webkvm-cli updates refresh` | Refresh package repositories (`POST /api/host/updates/refresh`). |
+| `webkvm-cli updates upgrade [pkg...]` | Upgrade all packages, or only the named ones (`POST /api/host/updates/upgrade`). |
 
 ---
 
@@ -75,7 +84,8 @@ webkvm-cli logout
 | Command | What it does |
 |---------|--------------|
 | `webkvm-cli backup targets` | List configured backup targets. |
-| `webkvm-cli backup run` | Trigger a backup now. |
+| `webkvm-cli backup run <target>` | Trigger a backup now. |
+| `webkvm-cli backup prune <target>` | Apply retention policy and prune obsolete backup runs on demand. |
 | `webkvm-cli backup jobs` | List backup jobs with status, start time and size. |
 | `webkvm-cli backup schedules` | List scheduled backups. |
 
@@ -222,6 +232,10 @@ webkvm-cli host disks probe /opt/webkvm/pools/webkvm-disks/ubuntu-26.04.qcow2
 
 # Deep inspection (OS/partitions, needs libguestfs on the host; polls a job)
 webkvm-cli host disks probe /opt/webkvm/pools/webkvm-disks/ubuntu-26.04.qcow2 --deep
+
+# Unmount a non-system disk, partition, or mount point and clean systemd units
+webkvm-cli host disks unmount /mnt/data
+webkvm-cli host disks unmount /dev/sdb1
 ```
 
 ---
@@ -255,18 +269,31 @@ webkvm-cli snippets delete <snippet-id>
 ## Network Management (`networks`)
 
 ```bash
-# List networks and bridges
+# List networks and bridges (includes VLAN-aware status)
 webkvm-cli networks list
 
 # Show detailed network configuration
 webkvm-cli networks show vmbr0
 
+# Create a pure Layer 2 bridge (virtual switch, no host IP)
+webkvm-cli networks create br-lan --kind isolated
+
+# Create a VLAN-aware Layer 2 trunk
+webkvm-cli networks create br-trunk --kind isolated --vlan-aware
+
+# Create a Layer 3 NAT network with DHCP
+webkvm-cli networks create br-nat --kind nat --cidr 10.50.0.0/24 --dhcp
+
+# Create a direct bridge bound to a physical NIC
+webkvm-cli networks create br-ext --kind direct --iface eth1 --vlan-aware
+
 # Inspect active DHCP leases
 webkvm-cli networks leases vmbr1
 
-# Start or stop network bridge
+# Start, stop, or delete network bridge
 webkvm-cli networks start <name>
 webkvm-cli networks stop <name>
+webkvm-cli networks delete <name>
 ```
 
 ---
@@ -311,6 +338,10 @@ webkvm-cli users list
 
 # Create operator account
 webkvm-cli users create operator1 "SecurePass123!" --role operator --email user@example.com
+
+# Update user password, role, email, or active status
+webkvm-cli users update operator1 --password "NewSecurePass456!" --role admin
+webkvm-cli users update operator1 --active false
 
 # Delete account
 webkvm-cli users delete operator1

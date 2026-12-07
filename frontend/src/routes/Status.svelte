@@ -1,4 +1,5 @@
 <script>
+  import { onMount, onDestroy } from 'svelte';
   import Alert from '$lib/components/Alert.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import StatCard from '$lib/components/StatCard.svelte';
@@ -28,9 +29,18 @@
   let hostMetrics = $state(null);
   let activeAlerts = $state([]);
   let incidents = $state([]);
+  // System notifications (SMART, RAID, ZFS…) live in the notify ring, not in
+  // the threshold-alert store. Without this the panel said "0 alerts" while
+  // two disk warnings sat in Settings -> Notifications.
+  let notifyEvents = $state([]);
   let clearingResolved = $state(false);
   let backupJobs = $state([]);
   let dashboardLoading = $state(true);
+
+  const sourceUpdate = $derived(status?.update_mode === 'source');
+  const updateChecked = $derived(status?.update_check_ok === true);
+  const updateAvailable = $derived(updateChecked && status.update_available);
+  const canUpdate = $derived(updateAvailable || (sourceUpdate && !updateChecked));
 
   async function clearResolved() {
     clearingResolved = true;
@@ -45,6 +55,16 @@
       clearingResolved = false;
     }
   }
+
+  // Only recent, actionable events: the ring keeps history since boot.
+  const recentNotify = $derived.by(() => {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    return (notifyEvents || []).filter((e) => {
+      const t = Date.parse(e.time);
+      const level = String(e.level || '').toLowerCase();
+      return Number.isFinite(t) && t >= cutoff && (level === 'warning' || level === 'critical');
+    });
+  });
 
   const hostCpuPoints = $derived(
     (hostMetrics?.points || []).map((p) => ({ t: p.t, v: p.cpu_usage }))
@@ -61,16 +81,18 @@
     // (it leaks destination paths and remote hosts), so for a viewer it
     // now answers 403 — which previously would have taken the host
     // metrics and the alert list down with it.
-    const [hm, al, jb, inc] = await Promise.allSettled([
+    const [hm, al, jb, inc, ne] = await Promise.allSettled([
       api.hostMetrics(),
       api.listActiveAlerts(),
       auth.isAdmin() ? api.listBackupJobs() : Promise.resolve({ jobs: [] }),
       api.listIncidents(),
+      auth.isAdmin() ? api.listNotifyEvents() : Promise.resolve({ events: [] }),
     ]);
     if (hm.status === 'fulfilled') hostMetrics = hm.value;
     if (al.status === 'fulfilled') activeAlerts = al.value?.alerts || [];
     if (jb.status === 'fulfilled') backupJobs = (jb.value?.jobs || []).slice(0, 5);
     if (inc.status === 'fulfilled') incidents = inc.value?.incidents || [];
+    if (ne.status === 'fulfilled') notifyEvents = ne.value?.events || [];
     dashboardLoading = false;
   }
 
@@ -267,7 +289,7 @@
     }
   }
 
-  $effect(() => {
+  onMount(() => {
     if (auth.isAdmin()) {
       loadStatus();
       loadLogs();
@@ -277,10 +299,11 @@
     }
     loadDashboard();
     loadCapabilities();
-    return () => {
-      if (logInterval) clearInterval(logInterval);
-      clearAllTimers();
-    };
+  });
+
+  onDestroy(() => {
+    if (logInterval) clearInterval(logInterval);
+    clearAllTimers();
   });
 </script>
 
@@ -472,7 +495,8 @@
               <div class="flex items-center justify-between gap-1">
                 <span class="font-medium truncate">{inc.alertname || inc.summary}</span>
                 <span
-                  class="text-[9px] px-1 py-0.2 rounded font-mono uppercase {inc.status === 'firing'
+                  class="text-[10px] px-1 py-0.2 rounded font-mono uppercase {inc.status ===
+                  'firing'
                     ? 'bg-destructive/20 text-destructive'
                     : 'bg-muted text-muted-foreground'}"
                 >
@@ -493,7 +517,12 @@
           </div>
         {/each}
 
-        {#if activeAlerts.length === 0 && incidents.length === 0}
+        {#if recentNotify.length > 0}
+          <p class="text-xs text-warning">
+            {t('status.recentNotifications', { n: recentNotify.length })}
+          </p>
+        {/if}
+        {#if activeAlerts.length === 0 && incidents.length === 0 && recentNotify.length === 0}
           <p class="text-sm text-muted-foreground py-2 text-center">{t('status.noIncidents')}</p>
         {/if}
       </div>
@@ -543,13 +572,13 @@
     </div>
     <Skeleton class="h-32 w-full mb-4" />
     <Skeleton class="h-24 w-full" />
-  {:else if status}
+  {:else if status && status.backend && status.host && status.disk && status.load}
     <!-- Stat cards -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
       <StatCard
         label={t('status.backend')}
-        status={status.backend.version ? 'running' : 'crashed'}
-        value={status.backend.version
+        status={status.backend?.version ? 'running' : 'crashed'}
+        value={status.backend?.version
           ? status.backend.version.startsWith('v')
             ? status.backend.version
             : `v${status.backend.version}`
@@ -558,25 +587,31 @@
       />
       <StatCard
         label={t('status.libvirt')}
-        status={status.libvirt.connected ? 'running' : 'crashed'}
-        value={status.libvirt.uri}
-        hint={status.libvirt.connected ? t('status.connected') : t('status.disconnected')}
+        status={status.libvirt?.connected ? 'running' : 'crashed'}
+        value={status.libvirt?.uri || '—'}
+        hint={status.libvirt?.connected ? t('status.connected') : t('status.disconnected')}
       />
       <StatCard
         label={t('status.host')}
         status="running"
-        value={status.host.hostname}
-        hint={status.host.os}
+        value={status.host?.hostname || '—'}
+        hint={status.host?.os || ''}
       />
       <StatCard
         label={t('status.update')}
-        status={status.update_available ? 'paused' : 'running'}
-        value={status.update_available
-          ? t('status.updateAvailable', { version: status.latest_version })
-          : t('status.upToDate')}
-        hint={t('status.currentVersion', {
-          version: status.backend.version ? status.backend.version.replace(/^v/, '') : '',
-        })}
+        status={updateChecked && !updateAvailable ? 'running' : 'paused'}
+        value={!updateChecked
+          ? t('status.updateCheckFailed')
+          : updateAvailable
+            ? sourceUpdate
+              ? t('status.updateFromSource')
+              : t('status.updateAvailable', { version: status.latest_version })
+            : t('status.upToDate')}
+        hint={updateAvailable && sourceUpdate
+          ? status.latest_commit
+          : t('status.currentVersion', {
+              version: status.backend?.version ? status.backend.version.replace(/^v/, '') : '',
+            })}
       />
     </div>
 
@@ -584,18 +619,18 @@
     <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
       <StatCard
         label={t('status.diskTitle')}
-        status={status.disk.used_pct > 90
+        status={status.disk?.used_pct > 90
           ? 'crashed'
-          : status.disk.used_pct > 75
+          : status.disk?.used_pct > 75
             ? 'paused'
             : 'running'}
-        value={`${fmtBytes(status.disk.used_bytes)} / ${fmtBytes(status.disk.total_bytes)}`}
-        hint={`${status.disk.used_pct.toFixed(1)}%`}
+        value={`${fmtBytes(status.disk?.used_bytes || 0)} / ${fmtBytes(status.disk?.total_bytes || 0)}`}
+        hint={`${(status.disk?.used_pct || 0).toFixed(1)}%`}
       />
       <StatCard
         label={t('status.loadTitle')}
         status="running"
-        value={`${status.load.load1.toFixed(2)} ${status.load.load5.toFixed(2)} ${status.load.load15.toFixed(2)}`}
+        value={`${(status.load?.load1 || 0).toFixed(2)} ${(status.load?.load5 || 0).toFixed(2)} ${(status.load?.load15 || 0).toFixed(2)}`}
         hint={t('status.hostUptime', { uptime: fmtUptime(status.host_uptime_sec) })}
       />
     </div>
@@ -753,29 +788,26 @@
               </div>
             </div>
           </button>
-          <button
-            onclick={() => (showUpdateConfirm = true)}
-            disabled={!status.update_available}
-            class="w-full flex items-start gap-3 px-3 py-2.5 text-sm rounded-md border border-border bg-background hover:bg-muted hover:border-border-hover transition text-left disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-background disabled:hover:border-border"
-          >
-            <Icon name="download" size={16} class="text-muted-foreground mt-0.5 shrink-0" />
-            <div class="min-w-0 flex-1">
-              <div class="font-medium">
-                {#if status.update_mode === 'source'}
-                  {t('status.updateFromSource')}
-                {:else}
-                  {t('status.updateTo', {
-                    version: status.latest_version || status.backend.version,
-                  })}
-                {/if}
+          {#if canUpdate}
+            <button
+              onclick={() => (showUpdateConfirm = true)}
+              class="w-full flex items-start gap-3 px-3 py-2.5 text-sm rounded-md border border-border bg-background hover:bg-muted hover:border-border-hover transition text-left disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-background disabled:hover:border-border"
+            >
+              <Icon name="download" size={16} class="text-muted-foreground mt-0.5 shrink-0" />
+              <div class="min-w-0 flex-1">
+                <div class="font-medium">
+                  {#if sourceUpdate}
+                    {t('status.updateFromSource')}
+                  {:else}
+                    {t('status.updateTo', { version: status.latest_version })}
+                  {/if}
+                </div>
+                <div class="text-xs text-muted-foreground mt-0.5">
+                  {sourceUpdate ? t('status.updateDescSource') : t('status.updateDescRelease')}
+                </div>
               </div>
-              <div class="text-xs text-muted-foreground mt-0.5">
-                {status.update_mode === 'source'
-                  ? t('status.updateDescSource')
-                  : t('status.updateDescRelease')}
-              </div>
-            </div>
-          </button>
+            </button>
+          {/if}
           <button
             onclick={() => (showBackupConfirm = true)}
             data-testid="backup-now-btn"
@@ -896,15 +928,11 @@
 <!-- Update confirm -->
 <ConfirmDialog
   bind:open={showUpdateConfirm}
-  title={status?.update_mode === 'source'
+  title={sourceUpdate
     ? t('status.updateFromSourceTitle')
     : t('status.updateToTitle', { version: status?.latest_version || '' })}
-  description={status?.update_mode === 'source'
-    ? t('status.updateConfirmSourceDesc')
-    : t('status.updateConfirmDesc')}
-  confirmLabel={status?.update_mode === 'source'
-    ? t('status.updateFromSource')
-    : t('status.update')}
+  description={sourceUpdate ? t('status.updateConfirmSourceDesc') : t('status.updateConfirmDesc')}
+  confirmLabel={sourceUpdate ? t('status.updateFromSource') : t('status.update')}
   variant="default"
   loading={updateLoading}
   onConfirm={doUpdate}

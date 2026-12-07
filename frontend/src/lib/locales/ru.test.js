@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import en from './en.js';
-import ru from './ru.js';
+import { messages } from '../i18n.svelte.js';
+import ruFile from './ru.js';
 
 // Recursively collect the set of leaf (string) key paths of a dictionary.
 function leafKeys(node, prefix = '') {
@@ -16,38 +16,50 @@ function leafKeys(node, prefix = '') {
   return keys;
 }
 
-describe('ru locale completeness', () => {
-  const enLeaves = leafKeys(en);
-  const ruLeaves = leafKeys(ru);
-  const enSet = new Set(enLeaves);
-  const ruSet = new Set(ruLeaves);
+// The upstream en/es/ca dictionaries are inlined in i18n.svelte.js; the
+// fork's ru dictionary lives in this directory and is injected into
+// `messages`. Upstream adds keys every release and the fork adds its own
+// (workstation, quick-create, …), so ru is allowed to lag behind en AND
+// to carry fork-only keys (t() falls back to en at runtime). What must
+// hold is: the injection works, and placeholder names survive
+// translation for every key that exists on both sides.
+describe('ru locale sanity', () => {
+  const en = messages.en;
+  const ru = ruFile;
 
-  it('ru has exactly the same leaf keys as en', () => {
-    const missing = enLeaves.filter((k) => !ruSet.has(k));
-    expect(missing, `keys missing in ru: ${missing.slice(0, 20).join(', ')}…`).toEqual([]);
+  const enSet = new Set(leafKeys(en));
+  const ruLeaves = leafKeys(ru);
+
+  it('ru file is injected as messages.ru and is non-empty', () => {
+    expect(messages.ru).toBe(ru);
+    expect(ruLeaves.length).toBeGreaterThan(50);
   });
 
-  it('ru has no keys that are absent in en', () => {
-    const extra = ruLeaves.filter((k) => !enSet.has(k));
-    expect(extra, `keys not present in en: ${extra.slice(0, 20).join(', ')}…`).toEqual([]);
+  it('ru covers most of the upstream en dictionary', () => {
+    const enLeaves = [...enSet];
+    const ruSet = new Set(ruLeaves);
+    const covered = enLeaves.filter((k) => ruSet.has(k));
+    // Loose floor: ru must translate most of upstream's UI, but exact
+    // parity would force a re-translation on every upstream release.
+    expect(covered.length / enLeaves.length).toBeGreaterThan(0.5);
   });
 
   it('ru preserves {placeholder} names in every translated string', () => {
-    // Compare the multiset of {var} placeholders key by key.
+    // Compare the multiset of {var} placeholders key by key, for keys
+    // that exist in both dictionaries.
     const placeholders = (s) => (s.match(/\{[A-Za-z_][\w.]*\}/g) || []).sort();
+    const getAt = (node, path) => path.split('.').reduce((o, k) => (o == null ? o : o[k]), node);
     const problems = [];
-    for (const key of enLeaves) {
-      let enNode = en;
-      let ruNode = ru;
-      for (const part of key.split('.')) {
-        enNode = enNode[part];
-        ruNode = ruNode[part];
+    for (const key of ruLeaves) {
+      const enVal = getAt(en, key);
+      const ruVal = getAt(ru, key);
+      if (typeof enVal !== 'string' || typeof ruVal !== 'string') continue;
+      const a = placeholders(enVal);
+      const b = placeholders(ruVal);
+      if (JSON.stringify(a) !== JSON.stringify(b)) {
+        problems.push(`${key}: en ${JSON.stringify(a)} vs ru ${JSON.stringify(b)}`);
       }
-      if (typeof enNode !== 'string' || typeof ruNode !== 'string') continue;
-      const a = placeholders(enNode).join(',');
-      const b = placeholders(ruNode).join(',');
-      if (a !== b) problems.push(`${key}: en[${a}] vs ru[${b}]`);
     }
-    expect(problems, `placeholder mismatches: ${problems.slice(0, 10).join(' | ')}`).toEqual([]);
+    expect(problems, problems.slice(0, 20).join('\n')).toEqual([]);
   });
 });

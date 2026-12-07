@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sys/unix"
 
 	"webkvm/internal/appliances"
 	"webkvm/internal/compute"
+	"webkvm/internal/fsutil"
 	"webkvm/internal/models"
 )
 
@@ -122,6 +124,47 @@ type baseImageLocation struct {
 	Pool string // empty for the legacy DataDir/base-images folder
 }
 
+func cachedBaseImageIn(dir, name string) bool {
+	path, err := fsutil.ResolveInRoots(filepath.Join(dir, name), []string{dir})
+	if err != nil {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular() && st.Size() > 1024*1024
+}
+
+func cachedBaseImageIsQCow2(path string) bool {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	resolved, err := fsutil.ResolveInRoots(filepath.Join(dir, filepath.Base(path)), []string{dir})
+	if err != nil {
+		return false
+	}
+	name, err := filepath.Rel(dir, resolved)
+	if err != nil {
+		return false
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	var magic [4]byte
+	_, err = f.ReadAt(magic[:], 0)
+	return err == nil && magic == [4]byte{'Q', 'F', 'I', 0xfb}
+}
+
 // findAllCachedBaseImages returns EVERY copy of a base image, most
 // preferred pool first, plus the legacy folder.
 //
@@ -146,20 +189,15 @@ func (h *Handler) findAllCachedBaseImages(id string) []baseImageLocation {
 		if err != nil {
 			continue
 		}
-		cand := filepath.Join(dir, name)
-		if rel, rerr := filepath.Rel(dir, cand); rerr != nil || strings.HasPrefix(rel, "..") || rel == ".." {
-			continue
-		}
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Size() > 1024*1024 {
-			out = append(out, baseImageLocation{Path: cand, Pool: p.Name})
+		if cachedBaseImageIn(dir, name) {
+			out = append(out, baseImageLocation{Path: filepath.Join(dir, name), Pool: p.Name})
 		}
 	}
 	// Legacy folder, written by builds before the pool was selectable.
-	legacy := filepath.Join(h.baseImagesDir(), id+".qcow2")
-	if rel, rerr := filepath.Rel(h.baseImagesDir(), legacy); rerr == nil && !strings.HasPrefix(rel, "..") && rel != ".." {
-		if st, err := os.Stat(legacy); err == nil && !st.IsDir() && st.Size() > 1024*1024 {
-			out = append(out, baseImageLocation{Path: legacy})
-		}
+	legacy := h.baseImagesDir()
+	realLegacy, err := filepath.EvalSymlinks(legacy)
+	if err == nil && fsutil.InRoots(realLegacy, []string{h.cfg.DataDir}) && cachedBaseImageIn(realLegacy, id+".qcow2") {
+		out = append(out, baseImageLocation{Path: filepath.Join(legacy, id+".qcow2")})
 	}
 	return out
 }
@@ -427,6 +465,16 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 
+		// One download per image, serialized with create/delete/move: a
+		// concurrent pull into another pool would both duplicate the file
+		// and race a VM create reading it.
+		release := h.acquireDeployLock("base-image:" + id)
+		defer release()
+		if cached := h.findAllCachedBaseImages(id); len(cached) > 0 {
+			updateJob(jobID, 100, "completed", app.Name+" is already cached.")
+			return
+		}
+
 		updateJob(jobID, 5, "downloading", "Starting download of "+app.Name+" from official mirror...")
 		destPath := filepath.Join(poolDir, baseImageName(app.ID))
 		tmpDest := destPath + ".tmp"
@@ -518,6 +566,8 @@ func (h *Handler) DeleteBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "invalid image id")
 		return
 	}
+	release := h.acquireDeployLock("base-image:" + id)
+	defer release()
 
 	// Look the image up rather than assuming the legacy folder: it may
 	// have been downloaded into any pool, or moved between pools

@@ -75,10 +75,17 @@ func IsManagedNetwork(id string) bool {
 	return IsManagedBridge(id)
 }
 
-// ListNetworks returns the host's REAL Linux bridges. Virtual/NAT
-// bridges (virbr*, lxdbr*, lxcbr*, docker, br-*) are excluded — they
-// are plumbing, never a place to attach a VM/container.
+// ListNetworks returns the host's Linux bridges, including native virtualization
+// bridges (virbr*, incusbr*).
 func (c *Connector) ListNetworks() ([]models.Network, error) {
+	if c.isRemote() {
+		// The host's /sys describes the WebKVM machine, not the node.
+		nets := c.remoteNetworks()
+		if nets == nil {
+			nets = []models.Network{}
+		}
+		return nets, nil
+	}
 	bridges := listLinuxBridges()
 	result := make([]models.Network, 0, len(bridges))
 	for _, b := range bridges {
@@ -131,7 +138,14 @@ func networkView(name string) models.Network {
 
 	cidr := bridgeIPv4(name)
 	if gateway == "" {
+		gateway = defaultGatewayFor(name)
+	}
+	if gateway == "" {
 		gateway = gatewayFromCIDR(cidr)
+	}
+	dhcp := dnsmasqUnitExists(name)
+	if !dhcp && (strings.HasPrefix(name, "virbr") || strings.HasPrefix(name, "incusbr") || strings.HasPrefix(name, "lxdbr")) && cidr != "" {
+		dhcp = true
 	}
 	return models.Network{
 		Name:         name,
@@ -140,7 +154,7 @@ func networkView(name string) models.Network {
 		Bridge:       name,
 		Interface:    iface,
 		CIDR:         cidr,
-		DHCP:         dnsmasqUnitExists(name),
+		DHCP:         dhcp,
 		DHCPStart:    dhcpStart,
 		DHCPEnd:      dhcpEnd,
 		Gateway:      gateway,
@@ -189,6 +203,9 @@ func inferKind(name string, realSlaves []string) (kind, iface string) {
 		if isPhysicalOrBondInterface(s) {
 			return "direct", s
 		}
+	}
+	if strings.HasPrefix(name, "virbr") || strings.HasPrefix(name, "incusbr") || strings.HasPrefix(name, "lxdbr") {
+		return "nat", ""
 	}
 	if natChecker != nil && natChecker(name) {
 		return "nat", ""
@@ -369,21 +386,44 @@ func (c *Connector) createDirectNetwork(name string, req models.CreateNetworkReq
 		}
 	}
 
+	// Support optional DHCP on direct bridges (e.g. host acts as DHCP server on the bridge)
+	dhcp := req.DHCP != nil && *req.DHCP
+	var dhcpStart, dhcpEnd string
+	var reservations []models.DHCPReservation
+	effectiveCIDR := cidr
+	if effectiveCIDR == "" {
+		effectiveCIDR = moved
+	}
+	if dhcp && effectiveCIDR != "" {
+		start, end, err := resolveDHCPRange(effectiveCIDR, req.DHCPStart, req.DHCPEnd)
+		if err == nil {
+			reservations, _ = normalizeReservations(effectiveCIDR, req.Reservations)
+			if err := configureBridgeDHCP(name, effectiveCIDR, start, end, cleanDNS, reservations); err == nil {
+				dhcpStart, dhcpEnd = start, end
+			}
+		}
+	}
+
 	if netStoreVar != nil {
 		storedCIDR := cidr
 		if storedCIDR == "" {
 			storedCIDR = moved
 		}
-		_ = netStoreVar.Save(netstore.Record{
-			Name:      name,
-			Kind:      "direct",
-			Interface: iface,
-			MovedIPv4: moved,
-			CIDR:      storedCIDR,
-			Gateway:   gateway,
-			DNS:       cleanDNS,
-			MTU:       req.MTU,
-		})
+		rec := netstore.Record{
+			Name:         name,
+			Kind:         "direct",
+			Interface:    iface,
+			MovedIPv4:    moved,
+			CIDR:         storedCIDR,
+			Gateway:      gateway,
+			DNS:          cleanDNS,
+			MTU:          req.MTU,
+			VLanAware:    vlanAware,
+			DHCPStart:    dhcpStart,
+			DHCPEnd:      dhcpEnd,
+			Reservations: reservations,
+		}
+		_ = netStoreVar.Save(rec)
 	}
 	return networkView(name), nil
 }
@@ -395,43 +435,60 @@ func (c *Connector) createDirectNetwork(name string, req models.CreateNetworkReq
 // fails (the check-then-apply in firewall.applyRuleset is atomic, so a
 // failure here never leaves a half-applied ruleset — only the just-
 // created bridge needs undoing).
+// createIsolatedOrNATNetwork creates a bare bridge (no physical NIC),
+// optionally assigns an IP, and configures DHCP (dnsmasq) if requested.
+// For kind="isolated" with no CIDR, it provisions an L2-only Linux bridge.
+// For kind="nat", it additionally sets up firewall masquerading.
 func (c *Connector) createIsolatedOrNATNetwork(name, kind string, req models.CreateNetworkRequest) (models.Network, error) {
-	if req.CIDR == "" {
-		return models.Network{}, fmt.Errorf("kind=%s requires cidr (e.g. 10.20.0.0/24)", kind)
+	if kind == "nat" && req.CIDR == "" {
+		return models.Network{}, fmt.Errorf("kind=nat requires cidr (e.g. 10.20.0.0/24)")
 	}
-	if ip, _, perr := net.ParseCIDR(req.CIDR); perr != nil || ip == nil {
-		return models.Network{}, fmt.Errorf("invalid CIDR %q", req.CIDR)
+	if req.CIDR != "" {
+		if ip, _, perr := net.ParseCIDR(req.CIDR); perr != nil || ip == nil {
+			return models.Network{}, fmt.Errorf("invalid CIDR %q", req.CIDR)
+		}
 	}
 
 	if out, err := exec.Command("ip", "link", "add", name, "type", "bridge").CombinedOutput(); err != nil {
 		return models.Network{}, fmt.Errorf("create Linux bridge %q: %v (%s)", name, err, strings.TrimSpace(string(out)))
 	}
-	// Proxmox-style: give the bridge a dummy port for carrier so it's
-	// UP and dnsmasq can bind (an empty bridge stays NO-CARRIER/DOWN).
-	dummy := dummyNameFor(name)
-	_ = exec.Command("ip", "link", "add", dummy, "type", "dummy").Run()
-	_ = exec.Command("ip", "link", "set", dummy, "master", name).Run()
-	_ = exec.Command("ip", "link", "set", dummy, "up").Run()
-	_ = exec.Command("ip", "link", "set", name, "up").Run()
 
 	teardown := func() {
 		exec.Command("ip", "link", "set", name, "down").Run()
 		exec.Command("ip", "link", "del", name).Run()
 	}
 
-	gwIP := req.Gateway
-	if gwIP == "" {
-		gwIP = gatewayFromCIDR(req.CIDR)
+	vlanAware := req.VLanAware != nil && *req.VLanAware
+	if vlanAware {
+		if out, err := exec.Command("ip", "link", "set", name, "type", "bridge", "vlan_filtering", "1").CombinedOutput(); err != nil {
+			teardown()
+			return models.Network{}, fmt.Errorf("enable vlan_filtering on %q: %v (%s)", name, err, strings.TrimSpace(string(out)))
+		}
 	}
-	cidrMask := "/24"
-	if parts := strings.SplitN(req.CIDR, "/", 2); len(parts) == 2 {
-		cidrMask = "/" + parts[1]
-	}
-	bridgeIPWithMask := gwIP + cidrMask
 
-	if out, err := exec.Command("ip", "addr", "add", bridgeIPWithMask, "dev", name).CombinedOutput(); err != nil {
-		teardown()
-		return models.Network{}, fmt.Errorf("assign %s to %q: %v (%s)", bridgeIPWithMask, name, err, strings.TrimSpace(string(out)))
+	// Proxmox-style: give the bridge a dummy port for carrier so it's
+	// UP (an empty bridge stays NO-CARRIER/DOWN).
+	dummy := dummyNameFor(name)
+	_ = exec.Command("ip", "link", "add", dummy, "type", "dummy").Run()
+	_ = exec.Command("ip", "link", "set", dummy, "master", name).Run()
+	_ = exec.Command("ip", "link", "set", dummy, "up").Run()
+	_ = exec.Command("ip", "link", "set", name, "up").Run()
+
+	if req.CIDR != "" {
+		gwIP := req.Gateway
+		if gwIP == "" {
+			gwIP = gatewayFromCIDR(req.CIDR)
+		}
+		cidrMask := "/24"
+		if parts := strings.SplitN(req.CIDR, "/", 2); len(parts) == 2 {
+			cidrMask = "/" + parts[1]
+		}
+		bridgeIPWithMask := gwIP + cidrMask
+
+		if out, err := exec.Command("ip", "addr", "add", bridgeIPWithMask, "dev", name).CombinedOutput(); err != nil {
+			teardown()
+			return models.Network{}, fmt.Errorf("assign %s to %q: %v (%s)", bridgeIPWithMask, name, err, strings.TrimSpace(string(out)))
+		}
 	}
 
 	// MTU first (validation is independent of DHCP), so a bad value
@@ -448,6 +505,10 @@ func (c *Connector) createIsolatedOrNATNetwork(name, kind string, req models.Cre
 	if len(req.Reservations) > 0 && !dhcp {
 		teardown()
 		return models.Network{}, fmt.Errorf("DHCP reservations require DHCP to be enabled")
+	}
+	if dhcp && req.CIDR == "" {
+		teardown()
+		return models.Network{}, fmt.Errorf("DHCP requires a CIDR to be configured")
 	}
 	if dhcp {
 		if err := validDNSList(req.DNS); err != nil {
@@ -472,7 +533,7 @@ func (c *Connector) createIsolatedOrNATNetwork(name, kind string, req models.Cre
 	}
 
 	if netStoreVar != nil {
-		rec := netstore.Record{Name: name, Kind: kind, CIDR: req.CIDR, MTU: req.MTU}
+		rec := netstore.Record{Name: name, Kind: kind, CIDR: req.CIDR, MTU: req.MTU, VLanAware: vlanAware}
 		if dhcp {
 			rec.DHCPStart, rec.DHCPEnd, rec.DNS = dhcpStart, dhcpEnd, dns
 			rec.Reservations = reservations
@@ -1111,7 +1172,7 @@ func (c *Connector) StopNetwork(name string) (models.Network, error) {
 	return networkView(name), nil
 }
 
-// bridgeIPv4 returns the bridge's IPv4 CIDR (e.g. "192.168.1.30/24"), or ""
+// bridgeIPv4 returns the bridge's IPv4 CIDR (e.g. "192.168.50.30/24"), or ""
 // when the bridge has no IPv4 address.
 func bridgeIPv4(br string) string {
 	out, err := exec.Command("ip", "-4", "-o", "addr", "show", "dev", br, "scope", "global").CombinedOutput()
@@ -1122,6 +1183,30 @@ func bridgeIPv4(br string) string {
 		if strings.Contains(f, "/") {
 			return f
 		}
+	}
+	return ""
+}
+
+// defaultGatewayFor returns the IPv4 default gateway routed through iface, or
+// "" when iface is not the default route. gatewayFromCIDR assumes the bridge
+// IP is the gateway, which only holds for NAT bridges (virbr0 ends in .1); on
+// a normal bridge such as br0 (192.168.1.4/24) it returned the host's own
+// address as the gateway.
+func defaultGatewayFor(iface string) string {
+	data, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n")[1:] {
+		f := strings.Fields(line)
+		if len(f) < 4 || f[0] != iface || f[1] != "00000000" {
+			continue
+		}
+		gw, err := strconv.ParseUint(f[2], 16, 32)
+		if err != nil {
+			continue
+		}
+		return net.IPv4(byte(gw), byte(gw>>8), byte(gw>>16), byte(gw>>24)).String()
 	}
 	return ""
 }

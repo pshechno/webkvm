@@ -22,11 +22,13 @@
   import EmptyState from '$lib/components/EmptyState.svelte';
   import RemoteFolderBrowser from '$lib/components/RemoteFolderBrowser.svelte';
   import * as Dialog from '$lib/components/ui/dialog';
+  import Icon from '$lib/components/Icon.svelte';
   import { Loader2 } from '@lucide/svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import AddScheduleDialog from '$lib/components/AddScheduleDialog.svelte';
   import Switch from '$lib/components/Switch.svelte';
+  import Spinner from '$lib/components/Spinner.svelte';
   import ProgressBar from '$lib/components/ProgressBar.svelte';
   import { tasks, upsertTask, finishTask } from '$lib/stores/tasks.svelte.js';
   import { progressLabel } from '$lib/progress.js';
@@ -142,6 +144,7 @@
   let askDeleteRun = $state(null); // { targetId, suffix }
   let askDeleteConfigState = $state(null); // { targetId }
   let runningBackups = $state({});
+  let pruningTargets = $state({});
   let filesLoading = $state({}); // targetId -> bool
   let configVerifying = $state({}); // targetId -> bool
 
@@ -650,6 +653,20 @@
       toast.error(err.message);
     } finally {
       runningBackups = { ...runningBackups, [target.id]: false };
+    }
+  }
+
+  async function pruneTarget(target) {
+    if (!target?.id) return;
+    try {
+      pruningTargets = { ...pruningTargets, [target.id]: true };
+      const res = await api.post(`/backup/targets/${target.id}/prune`, {});
+      toast.success(t('backup.pruneSuccess', { n: res?.removed || 0 }));
+      await loadFiles(target.id);
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      pruningTargets = { ...pruningTargets, [target.id]: false };
     }
   }
 
@@ -1337,6 +1354,22 @@
               >
                 {activeBackup?.targetId === target.id ? t('backup.running') : t('backup.backupNow')}
               </Button>
+              {#if target.retention && (target.retention.keep_last > 0 || target.retention.keep_days > 0 || target.retention.keep_daily > 0 || target.retention.keep_weekly > 0 || target.retention.keep_monthly > 0)}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onclick={() => pruneTarget(target)}
+                  disabled={pruningTargets[target.id]}
+                  title={t('backup.pruneTooltip')}
+                >
+                  {#if pruningTargets[target.id]}
+                    <Spinner size="xs" />
+                  {:else}
+                    <Icon name="trash-2" size={12} class="mr-1" />
+                    {t('backup.pruneBtn')}
+                  {/if}
+                </Button>
+              {/if}
               {#if target.id !== 'default'}
                 <Button size="xs" variant="outline" onclick={() => editTarget(target)}
                   >{t('common.edit')}</Button
@@ -2038,9 +2071,14 @@
         {testing ? t('backup.testing') : t('backup.test')}
       </Button>
       {#if testResult}
-        <span class="text-xs {testResult.ok ? 'text-success' : 'text-destructive'}"
-          >{testResult.ok ? '✓ ' : '✗ '}{testResult.message}</span
+        <span
+          class="text-xs inline-flex items-center gap-1 {testResult.ok
+            ? 'text-success'
+            : 'text-destructive'}"
         >
+          <Icon name={testResult.ok ? 'check' : 'x'} size={12} />
+          <span>{testResult.message}</span>
+        </span>
       {/if}
     </div>
 

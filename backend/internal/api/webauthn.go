@@ -10,6 +10,7 @@ import (
 
 	"webkvm/internal/audit"
 	"webkvm/internal/auth"
+	"webkvm/internal/logging"
 	"webkvm/internal/models"
 
 	"github.com/go-chi/chi/v5"
@@ -213,33 +214,7 @@ func (h *Handler) WebAuthnLoginBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		Username string `json:"username"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	if req.Username != "" && h.loginLimiter != nil {
-		if ok, retry := h.loginLimiter.Allow(r, req.Username); !ok {
-			auth.WriteRateLimited(w, retry)
-			return
-		}
-	}
-
-	var u *models.User
-	if req.Username != "" {
-		var err error
-		u, err = h.userStore.Get(req.Username)
-		if err != nil || !u.Active {
-			jsonErr(w, http.StatusNotFound, "user not found or inactive")
-			return
-		}
-		if len(u.WebAuthnCredentials) == 0 {
-			jsonErr(w, http.StatusBadRequest, "no passkeys registered for this user")
-			return
-		}
-	}
-
-	assertion, sessionID, err := h.webauthn.BeginLogin(u, r)
+	assertion, sessionID, err := h.webauthn.BeginLogin(nil, r)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -309,7 +284,7 @@ func (h *Handler) WebAuthnLoginFinish(w http.ResponseWriter, r *http.Request) {
 
 	u, cred, err := h.webauthn.FinishLogin(sessionID, findUser, credBytes, r)
 	if err != nil {
-		_, _, ip := audit.FromRequest(r)
+		ip, fromHeader := logging.ClientIPInfo(r)
 		if h.loginLimiter != nil {
 			userKey := "passkey"
 			if u != nil && u.Username != "" {
@@ -318,7 +293,7 @@ func (h *Handler) WebAuthnLoginFinish(w http.ResponseWriter, r *http.Request) {
 			h.loginLimiter.RecordFailure(r, userKey)
 		}
 		if h.jail != nil {
-			h.jail.RecordFailure(ip, "failed passkey login: "+err.Error())
+			h.jail.RecordFailureClient(ip, fromHeader, "failed passkey login: "+err.Error())
 		}
 		if h.audit != nil {
 			h.audit.Log(audit.Entry{

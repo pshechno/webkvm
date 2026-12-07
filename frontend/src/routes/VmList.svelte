@@ -1,5 +1,27 @@
 <script>
   import { SvelteSet, SvelteURLSearchParams, SvelteMap } from 'svelte/reactivity';
+  import {
+    migrationTargets,
+    canonicalNodeName,
+    vmNodeName,
+    mergeSelfVms,
+    missingHaWorkloads,
+    foldHaMissing,
+    withoutSelfDuplicates,
+    nodeHealth as registryHealth,
+  } from '$lib/utils/nodes.js';
+  import {
+    nodeIssues,
+    nodeHealth,
+    vmQuery,
+    vmHv,
+    isRemoteVm,
+    remoteErrorText,
+  } from '$lib/utils/remoteRoutes.js';
+  import { mergePendingVms } from '$lib/utils/pendingVms.js';
+  import { getCloudInitPasswordErrorKey } from '$lib/utils/cloudInitValidation.js';
+  import NodeHealthBanner from '$lib/components/NodeHealthBanner.svelte';
+  import VmNodeCell from '$lib/components/vm-list/VmNodeCell.svelte';
   import SearchInput from '$lib/components/SearchInput.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import Alert from '$lib/components/Alert.svelte';
@@ -7,14 +29,14 @@
   import EmptyState from '$lib/components/EmptyState.svelte';
   import ProgressBar from '$lib/components/ProgressBar.svelte';
   import { upsertTask, updateTask, finishTask } from '$lib/stores/tasks.svelte.js';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import { api } from '$lib/stores/auth.svelte.js';
   import { events } from '$lib/stores/events.svelte.js';
   import { getRoute, navigate } from '$lib/router.svelte.js';
   import { auth } from '$lib/stores/auth.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { t } from '../lib/i18n.svelte.js';
-  import { purposeLabel, vmDiskPools, containerPools, deployablePools } from '$lib/purpose.js';
+  import { vmDiskPools, containerPools, deployablePools } from '$lib/purpose.js';
   import { stateDotClass } from '$lib/utils/vmState.js';
   import {
     computeTypeBadgeClass,
@@ -33,8 +55,8 @@
     applySort,
   } from '$lib/stores/vmOrder.svelte.js';
 
-  // Friendly label for a network option {name, bridge} (v1.4 Fase 4.1):
-  // "Red Interna (vmbr0)" instead of a raw bridge/name.
+  // Friendly label for a network option {name, bridge} (v1.4 Phase 4.1):
+  // "Internal network (vmbr0)" instead of a raw bridge/name.
   function netDisplay(n) {
     if (!n) return '';
     return networkLabel({ name: n.name, bridge: n.bridge });
@@ -44,6 +66,11 @@
   import { Input } from '$lib/components/ui/input';
   import { Label } from '$lib/components/ui/label';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+  import HaToggle from '$lib/components/HaToggle.svelte';
+  import HaReleasedList from '$lib/components/HaReleasedList.svelte';
+  import { clusterModule, refreshClusterModule } from '$lib/stores/clusterModule.svelte.js';
+  import { haWorkloads, refreshHaWorkloads } from '$lib/stores/haWorkloads.svelte.js';
+  import { isHaManaged } from '$lib/utils/haWorkloads.js';
   import BulkActionBar from '$lib/components/BulkActionBar.svelte';
   import Gauge from '$lib/components/Gauge.svelte';
   import { gaugeStyle, toggleGaugeStyle } from '$lib/stores/gaugeStyle.svelte.js';
@@ -52,6 +79,10 @@
   import CredentialsModal from '$lib/components/CredentialsModal.svelte';
   import ManageGroupsDialog from '$lib/components/ManageGroupsDialog.svelte';
   import * as Dialog from '$lib/components/ui/dialog';
+  import VmImportModal from '$lib/components/vm-list/VmImportModal.svelte';
+  import VmImportLxcModal from '$lib/components/vm-list/VmImportLxcModal.svelte';
+  import VmAssignGroupModal from '$lib/components/vm-list/VmAssignGroupModal.svelte';
+  import VmInstantiateModal from '$lib/components/vm-list/VmInstantiateModal.svelte';
   import Chart from '$lib/components/Chart.svelte';
   import StatCard from '$lib/components/StatCard.svelte';
   import { formatRate } from '$lib/utils/format.js';
@@ -77,11 +108,87 @@
     CloudCog,
     Box,
     SquareTerminal,
+    LayoutGrid,
+    List,
+    Copy,
+    Check,
+    Server,
   } from '@lucide/svelte';
 
   let vms = $state([]);
   let loading = $state(true);
+  // First load only: this server's VMs are shown while the federated list
+  // (which waits on every remote node) is still on its way.
+  let remoteLoading = $state(false);
   let error = $state('');
+
+  // View mode: 'grid' (cards) vs 'table' (dense tabular)
+  let viewMode = $state(
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem('webkvm.vmlist.view_mode') || 'grid'
+      : 'grid'
+  );
+
+  function setViewMode(mode) {
+    viewMode = mode;
+    try {
+      localStorage.setItem('webkvm.vmlist.view_mode', mode);
+    } catch {
+      /* ignore if storage is restricted */
+    }
+  }
+
+  // 1-click IP copy with instant feedback
+  let copiedIp = $state('');
+  let copyTimeout = null;
+
+  function copyIp(ip, e) {
+    if (e) e.stopPropagation();
+    if (!ip) return;
+    navigator.clipboard
+      .writeText(ip)
+      .then(() => {
+        copiedIp = ip;
+        toast.success(`${t('vms.ipCopied')}: ${ip}`);
+        if (copyTimeout) clearTimeout(copyTimeout);
+        copyTimeout = setTimeout(() => {
+          copiedIp = '';
+        }, 1800);
+      })
+      .catch(() => {
+        /* ignore clipboard rejection */
+      });
+  }
+
+  // Cluster nodes (telemetry & filtering for multi-node clusters)
+  let clusterNodes = $state([]);
+  // Display name of this host: the registry now names the local node after
+  // the hostname, but instances keep "local" as their internal node key.
+  const localNodeName = $derived(clusterNodes.find((n) => n.type === 'local')?.name || 'local');
+  // A remote registry entry that points back at this server (is_self) is
+  // this server: never a second chip, group or target.
+  const remoteNodes = $derived(withoutSelfDuplicates(clusterNodes));
+  const nodeKey = (v) => vmNodeName(v, clusterNodes, localNodeName);
+  const availableNodes = $derived.by(() => {
+    const set = new SvelteSet([localNodeName]);
+    for (const n of remoteNodes) {
+      if (n.type !== 'local' && n.name) set.add(n.name);
+    }
+    for (const v of vms) set.add(nodeKey(v));
+    return Array.from(set);
+  });
+  const nodeFilterKey = $derived(
+    nodeFilter === 'all' ? 'all' : canonicalNodeName(nodeFilter, clusterNodes, localNodeName)
+  );
+  const nodeDisplay = (name) =>
+    name === localNodeName ? `${name} (${t('nodeSelf.thisServer')})` : name;
+  const healthText = (h) =>
+    h === 'no_access' ? t('nodeSelf.statusNoAccess') : t(`remote.status.${h}`);
+  // VMs reported through the self-duplicate entry merge into this server.
+  function applySelfMerge() {
+    const merged = mergeSelfVms(vms, clusterNodes, localNodeName);
+    if (merged.length !== vms.length || merged.some((v, i) => v !== vms[i])) vms = merged;
+  }
 
   // Read initial filter state from URL query.
   const route = $derived(getRoute());
@@ -91,6 +198,12 @@
   let search = $state(readQuery('q'));
   let groupFilter = $state(readQuery('group') || 'all');
   let stateFilter = $state(readQuery('state') || 'all');
+  let nodeFilter = $state(readQuery('node') || 'all');
+  // Unmanaged VMs stay visible by default; the toggle can hide them.
+  let showUnmanaged = $state(readQuery('unmanaged') !== '0');
+  let groupByNode = $state(readQuery('group_by') !== 'off');
+  // Last SSH test per node id (admin only) so the banner can name the exact code.
+  let sshAccess = $state({});
   // v1.4 Fase 4: type filter (All · VMs · Containers), PLAN-LXD 5.1.
   let typeFilter = $state(readQuery('type') || 'all');
 
@@ -100,6 +213,8 @@
     if (search) q.set('q', search);
     if (groupFilter && groupFilter !== 'all') q.set('group', groupFilter);
     if (stateFilter && stateFilter !== 'all') q.set('state', stateFilter);
+    if (nodeFilter && nodeFilter !== 'all') q.set('node', nodeFilter);
+    if (!showUnmanaged) q.set('unmanaged', '0');
     if (typeFilter && typeFilter !== 'all') q.set('type', typeFilter);
     if (selectMode) q.set('select', '1');
     const target = '/vms' + (q.toString() ? '?' + q.toString() : '');
@@ -147,10 +262,21 @@
   // two independently-maintained lists.
   const palette = CATEGORICAL_COLORS;
 
+  const totalVcpus = $derived(vms.reduce((acc, v) => acc + (v.vcpus || 0), 0));
+  const totalRamGB = $derived((vms.reduce((acc, v) => acc + (v.ram_mb || 0), 0) / 1024).toFixed(1));
+
   // Confirm dialog state
   let confirmDeleteOpen = $state(false);
   let confirmDeleteVm = $state(null);
   let confirmDeleteLoading = $state(false);
+
+  // Migrate dialog state (cluster: move a VM to another node)
+  let migrateOpen = $state(false);
+  let migrateVm = $state(null);
+  let migrateDest = $state('');
+  let migrateLive = $state(true);
+  let migrateSharedStorage = $state(false);
+  let migrateBusy = $state(false);
 
   // Bulk confirm dialog
   let confirmBulkOpen = $state(false);
@@ -182,11 +308,11 @@
   let showInstantiate = $state(false);
   let instTemplates = $state([]);
   let instTemplateId = $state('');
-  let showInstPass = $state(false);
   let instName = $state('');
   let instCI = $state(false);
   let instCIUser = $state('');
   let instCIPassword = $state('');
+  let instCISudoNoPassword = $state(false);
   let instCIKey = $state('');
   let instCIHostname = $state('');
   let instSaving = $state(false);
@@ -204,6 +330,7 @@
   let appNames = $state({}); // applianceId -> custom VM name
   let appCIUsers = $state({}); // applianceId -> cloud-init username
   let appCIPasswords = $state({}); // applianceId -> cloud-init password
+  let appCISudoNoPassword = $state({});
   let showAppPass = $state({}); // applianceId -> password visibility
   let appNets = $state({}); // applianceId -> network name
   // V13-DATA-02: per-appliance eligible-pool selection + the loaded list.
@@ -290,115 +417,6 @@ apt-get update -y
 
   function toggleMenu(vmId) {
     menuFor = menuFor === vmId ? null : vmId;
-    snapMenuFor = null;
-  }
-
-  // Snapshot quick actions on the card menu. The revert submenu loads
-  // the snapshot list lazily, only when the user actually opens it.
-  let snapMenuFor = $state(null); // vm id whose revert-to-snapshot submenu is open
-  let snapList = $state([]);
-  let snapListLoading = $state(false);
-  let revertConfirmOpen = $state(false);
-  let revertConfirmVm = $state(null);
-  let revertConfirmSnapshot = $state(null);
-  let revertLoading = $state(false);
-
-  function defaultSnapshotName() {
-    const d = new Date();
-    const p = (n) => String(n).padStart(2, '0');
-    return `snap-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
-  }
-
-  async function openSnapSubmenu(vm, mode = 'revert') {
-    snapMenuFor = vm.id;
-    snapMenuMode = mode;
-    snapList = [];
-    snapListLoading = true;
-    try {
-      snapList = await api.listSnapshots(vm.id);
-    } catch (e) {
-      toast.error(e.message);
-      snapMenuFor = null;
-      menuFor = null;
-    } finally {
-      snapListLoading = false;
-    }
-  }
-
-  function askRevertSnapshot(vm, snap) {
-    revertConfirmVm = vm;
-    revertConfirmSnapshot = snap;
-    revertConfirmOpen = true;
-    menuFor = null;
-    snapMenuFor = null;
-  }
-
-  async function doRevertSnapshot() {
-    revertLoading = true;
-    try {
-      await api.revertSnapshot(revertConfirmVm.id, revertConfirmSnapshot.name);
-      revertConfirmOpen = false;
-      toast.success(t('vmDetail.reverted'));
-      await loadVMs();
-    } catch (e) {
-      toast.error(e.message);
-      revertConfirmOpen = false;
-    } finally {
-      revertLoading = false;
-    }
-  }
-
-  // Clone-from-snapshot: the snapshot submenu is shared with the revert
-  // flow (snapMenuMode picks what clicking a snapshot does); the chosen
-  // snapshot opens a small dialog asking for the new VM's name.
-  let snapMenuMode = $state('revert'); // 'revert' | 'clone'
-  let snapCloneOpen = $state(false);
-  let snapCloneVm = $state(null);
-  let snapCloneSnapshot = $state(null);
-  let snapCloneName = $state('');
-  let snapCloneStart = $state(false);
-  let snapCloneKeepMAC = $state(false);
-  let snapCloneLoading = $state(false);
-
-  function defaultCloneFromSnapshotName(vmName) {
-    const d = new Date();
-    const p = (n) => String(n).padStart(2, '0');
-    return `${vmName}-clone-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
-  }
-
-  function askCloneFromSnapshot(vm, snap) {
-    snapCloneVm = vm;
-    snapCloneSnapshot = snap;
-    snapCloneName = defaultCloneFromSnapshotName(vm.name);
-    snapCloneStart = false;
-    snapCloneKeepMAC = false;
-    snapCloneOpen = true;
-    menuFor = null;
-    snapMenuFor = null;
-  }
-
-  async function doCloneFromSnapshot() {
-    if (!snapCloneName.trim()) return;
-    snapCloneLoading = true;
-    try {
-      const res = await api.cloneFromSnapshot(snapCloneVm.id, snapCloneSnapshot.name, {
-        name: snapCloneName.trim(),
-        start: snapCloneStart,
-        keep_mac: snapCloneKeepMAC,
-      });
-      const cloned = await api.waitJob(res.job, {
-        title: `${t('vms.cloneFromSnapshot')}: ${snapCloneSnapshot.name} (${snapCloneVm.alias || snapCloneVm.name}) ➔ ${snapCloneName.trim()}`,
-        kind: 'clone',
-      });
-      snapCloneOpen = false;
-      toast.success(t('vms.cloned', { name: cloned?.name || snapCloneName.trim() }));
-      await loadVMs();
-    } catch (e) {
-      toast.error(e.message);
-      snapCloneOpen = false;
-    } finally {
-      snapCloneLoading = false;
-    }
   }
 
   // Direct per-VM entry point for group assignment — reuses the same
@@ -416,43 +434,36 @@ apt-get update -y
     // Never fire the same mutation twice (double-click / key
     // repeat). A busy flag is set synchronously before any await.
     if (quickBusy === key) return;
+    if (memberOffline(vm)) {
+      toast.error(t('remote.list.memberOfflineHint'));
+      return;
+    }
     quickBusy = key;
     menuFor = null;
     try {
       switch (action) {
         case 'start':
-          await api.startVM(vm.id);
+          await api.startVM(vm.id, vm.node, vmHv(vm));
           toast.success(t('vms.startedName', { name: vm.alias || vm.name }));
           break;
-        case 'shutdown':
-          await api.shutdownVM(vm.id);
-          toast.success(t('vms.shutdownSent', { name: vm.alias || vm.name }));
-          break;
-        case 'forceoff':
-          await api.forceOffVM(vm.id);
-          toast.success(t('vms.forceoffDone', { name: vm.alias || vm.name }));
-          break;
-        case 'snapshot': {
-          // Default-name snapshot (snap-YYYYMMDD-HHMM). For running VMs
-          // the backend applies disk-only + quiesce on its own, so the
-          // caller does not need to care about the VM state.
-          const snapName = defaultSnapshotName();
-          const res = await api.createSnapshot(vm.id, {
-            name: snapName,
-            description: t('vms.quickSnapshotDesc'),
-          });
-          await api.waitJob(res.job, {
-            title: `${t('vmDetail.createSnapshot')}: ${snapName} (${vm.alias || vm.name})`,
-            kind: 'snapshot',
-          });
-          toast.success(t('vmDetail.snapshotCreated'));
+        case 'shutdown': {
+          const res = await api.shutdownVM(vm.id, vm.node, vmHv(vm));
+          if (res?.confirmed === false) {
+            toast.warning(t('vms.shutdownNotConfirmed', { name: vm.alias || vm.name }));
+          } else {
+            toast.success(t('vms.shutdownSent', { name: vm.alias || vm.name }));
+          }
           break;
         }
+        case 'forceoff':
+          await api.forceOffVM(vm.id, vm.node, vmHv(vm));
+          toast.success(t('vms.forceoffDone', { name: vm.alias || vm.name }));
+          break;
         case 'clone': {
           const cloneTargetName = `${vm.name}-clone`;
           const res = await api.cloneVM(vm.id, { name: cloneTargetName });
           const cloned = await api.waitJob(res.job, {
-            title: `Clonando VM: ${vm.alias || vm.name} ➔ ${cloneTargetName}`,
+            title: `Clonando VM: ${vm.alias || vm.name} -> ${cloneTargetName}`,
             kind: 'clone',
           });
           const cloneName = cloned?.name || cloneTargetName;
@@ -462,10 +473,29 @@ apt-get update -y
           return;
         }
         case 'template':
-          await api.makeVMTemplate(vm.id);
+          await api.makeVMTemplate(vm.id, vm.node, vmHv(vm));
           toast.success(t('vms.madeTemplate', { name: vm.alias || vm.name }));
           break;
+        case 'migrate': {
+          const candidates = migrationTargets(clusterNodes, vm, localNodeName).map((n) => n.name);
+          if (candidates.length === 0) {
+            toast.error(t('vms.noMigrateTarget'));
+            return;
+          }
+          migrateVm = vm;
+          migrateDest = candidates[0];
+          migrateLive = vm.state !== 'shutoff';
+          migrateSharedStorage = false;
+          migrateOpen = true;
+          return;
+        }
         case 'console': {
+          // The legacy /console/{id} page does not go through node dispatch:
+          // a VM on another node opens its console inside its detail page.
+          if (isRemoteVm(vm)) {
+            navigate('/vms/' + vm.id, { query: { ...vmQuery(vm), tab: 'console' } });
+            return;
+          }
           // The VNC console is a separate server-rendered page (not an
           // SPA route) authenticated with a short-lived, VM-scoped
           // ticket — never the session JWT. Mirrors VmDetail.svelte's
@@ -480,7 +510,7 @@ apt-get update -y
         }
         case 'serial':
           // Embedded serial console lives in the VM detail page.
-          navigate('/vms/' + vm.id, { query: { serial: '1' } });
+          navigate('/vms/' + vm.id, { query: { serial: '1', ...vmQuery(vm) } });
           return;
       }
       await loadVMs();
@@ -515,12 +545,19 @@ apt-get update -y
     if (typeFilter !== 'all') {
       out = out.filter((v) => (typeFilter === 'container' ? isContainer(v) : v.type === 'vm'));
     }
+    if (nodeFilter !== 'all') {
+      out = out.filter((v) => nodeKey(v) === nodeFilterKey);
+    }
+    if (!showUnmanaged) {
+      out = out.filter((v) => v.managed !== false);
+    }
     if (q) {
       out = out.filter(
         (v) =>
           (v.name || '').toLowerCase().includes(q) ||
           (v.alias && v.alias.toLowerCase().includes(q)) ||
           (v.ip && v.ip.includes(q)) ||
+          (v.node && v.node.toLowerCase().includes(q)) ||
           vmIps(v).some((ip) => ip.includes(q))
       );
     }
@@ -575,7 +612,16 @@ apt-get update -y
         ram: lastMetricVal(metricsByVm[v.id]?.ram?.points),
       };
     }
-    return applySort(filteredVms, metricsMap);
+    const sorted = applySort(filteredVms, metricsMap);
+    if (!groupByNode) return sorted;
+    // Stable: keep the chosen order inside every node group.
+    const order = {};
+    let n = 0;
+    for (const v of sorted) {
+      const k = nodeKey(v);
+      if (!(k in order)) order[k] = n++;
+    }
+    return [...sorted].sort((a, b) => order[nodeKey(a)] - order[nodeKey(b)]);
   });
 
   const SORT_OPTIONS = [
@@ -628,11 +674,24 @@ apt-get update -y
     dragOverVmId = null;
   }
 
+  // HA-managed workloads are driven by Pacemaker: lock the power actions and
+  // use the HA controls (Move, Disable) instead of Migrate.
+  const haManaged = (vm) => isHaManaged(vm, haWorkloads.workloads);
+
   onMount(() => {
-    loadVMs();
+    if (auth.isAdmin()) {
+      refreshClusterModule().then(() => {
+        if (clusterModule.enabled) refreshHaWorkloads();
+      });
+    }
+    loadVMs({ localFirst: true });
     loadGroups();
+    loadNodes();
+    loadSshAccess();
     // Subscribe to VM state events for realtime updates
     const off = events.onVmState((e) => {
+      // An in-flight snapshot may predate this event; follow it with a fresh one.
+      if (listFlight) loadVMs({ silent: true });
       const idx = vms.findIndex((v) => v.id === e.vm_id);
       if (idx >= 0) {
         const prev = vms[idx];
@@ -657,30 +716,174 @@ apt-get update -y
   // Never leave the appliance-job poller running after this
   // page unmounts — a leaked interval would keep hitting the API (and
   // re-rendering toasts) while the user is elsewhere.
+  // Set once the page is left. An in-flight load that answers afterwards
+  // must drop its result: writing state and then reading a $derived of a
+  // destroyed component is what Svelte reports as `derived_inert`.
+  let destroyed = false;
   onDestroy(() => {
+    destroyed = true;
     stopAppPoller();
   });
 
-  async function loadVMs() {
-    loading = true;
+  // localFirst (first load): ask for this server's VMs (?scope=local) next
+  // to the federated list and render them as soon as they arrive; the full
+  // list replaces them when the remote nodes have answered. Reloads after
+  // an action keep the full list on screen and ask for the full list only
+  // (no flicker of remote VMs). VMs just created from this browser are
+  // merged in until a listing includes them (utils/pendingVms.js).
+  let seenReconnect = events.reconnectVersion;
+  $effect(() => {
+    const version = events.reconnectVersion;
+    if (version !== seenReconnect) {
+      seenReconnect = version;
+      untrack(() => loadVMs({ silent: true }));
+    }
+  });
+
+  let listFlight = null;
+  let queuedList = null;
+  function loadVMs(options = {}) {
+    if (destroyed) return Promise.resolve();
+    if (listFlight) {
+      queuedList = { silent: (queuedList?.silent ?? true) && !!options.silent };
+      return listFlight;
+    }
+    listFlight = (async () => {
+      do {
+        queuedList = null;
+        await loadVMSnapshot(options);
+        options = queuedList;
+      } while (options && !destroyed);
+    })().finally(() => (listFlight = null));
+    return listFlight;
+  }
+
+  async function loadVMSnapshot({ localFirst = false, silent = false } = {}) {
+    if (!silent) loading = true;
     error = '';
+    let fullArrived = false;
+    if (localFirst) {
+      api
+        .listVMs({ scope: 'local' })
+        .then((list) => {
+          if (destroyed || fullArrived || !Array.isArray(list)) return;
+          const merged = mergePendingVms(list);
+          // Nothing local yet: keep the spinner rather than an empty list.
+          if (merged.length === 0) return;
+          vms = merged;
+          applySelfMerge();
+          loading = false;
+          remoteLoading = true;
+        })
+        .catch(() => {});
+    }
     try {
-      vms = await api.listVMs();
+      const list = await api.listVMs();
+      fullArrived = true;
+      if (destroyed) return;
+      vms = mergePendingVms(list);
+      applySelfMerge();
       // Fire-and-forget sparkline load; don't block the table render.
-      loadSparklines();
+      if (!silent) loadSparklines();
     } catch (e) {
+      fullArrived = true;
+      if (destroyed) return;
       error = e.message;
     } finally {
-      loading = false;
+      if (!destroyed) {
+        loading = false;
+        remoteLoading = false;
+      }
+    }
+  }
+
+  async function loadSshAccess() {
+    if (!auth.isAdmin()) return;
+    try {
+      const ov = await api.getClusterSSH();
+      if (destroyed) return;
+      const map = {};
+      for (const n of ov?.nodes || []) {
+        const code = n.last_test?.ok === false ? n.last_test?.code || '' : '';
+        const hk = n.host_key?.state === 'changed' ? 'host_key_changed' : '';
+        // pool_error: why the node's connection is failing right now (typed
+        // code), so the banner is exact even if no test was ever run.
+        const pool = n.pool_error || '';
+        if (code || hk || pool) map[n.id] = { code: hk || pool || code };
+      }
+      sshAccess = map;
+    } catch {
+      sshAccess = {};
+    }
+  }
+
+  const memberOffline = (vm) => vm?.member_online === false;
+  // Nodes that answer but cannot be logged into over SSH yet: their VMs are
+  // missing from the list, so the banner says why (never "offline").
+  const healthIssues = $derived([
+    ...nodeIssues(vms, remoteNodes, sshAccess),
+    ...remoteNodes
+      .filter((n) => n.type !== 'local' && registryHealth(n) === 'no_access')
+      .map((n) => ({
+        id: n.id,
+        name: n.name,
+        kind: 'no_access',
+        stale: false,
+        code: sshAccess[n.id]?.code || n.access_code || 'no_key',
+        access: true,
+      })),
+  ]);
+  function healthOf(vm) {
+    const key = nodeKey(vm);
+    const node = isRemoteVm(vm) ? clusterNodes.find((n) => n.id === vm.node_id) : null;
+    if (node && registryHealth(node) === 'no_access') return 'no_access';
+    return nodeHealth(
+      node,
+      vms.filter((v) => nodeKey(v) === key)
+    );
+  }
+  // HA workloads (cluster_ha module, admin only) that the VM list does not
+  // show, with the reason: unregistered node, no SSH access, offline...
+  const haMissingAll = $derived(
+    clusterModule.enabled && haWorkloads.loaded && !loading && !error
+      ? missingHaWorkloads(haWorkloads.workloads, vms, clusterNodes)
+      : []
+  );
+  // One notice per cause: workloads hidden by a node already in the health
+  // banner are named there; the HA notice keeps only the other reasons.
+  const haFold = $derived(foldHaMissing(haMissingAll, healthIssues));
+  const haMissing = $derived(haFold.rest);
+  async function toggleManaged(vm, managed) {
+    try {
+      await api.setVMManaged(vm.id, vm.node, vmHv(vm), managed);
+      vms = vms.map((v) => (v.id === vm.id && v.node === vm.node ? { ...v, managed } : v));
+      const name = vm.alias || vm.name;
+      toast.success(
+        t(managed ? 'remote.list.managedSaved' : 'remote.list.unmanagedSaved', { name })
+      );
+    } catch (e) {
+      toast.error(remoteErrorText(t, e));
     }
   }
 
   async function loadGroups() {
     try {
       const res = await api.listGroups();
+      if (destroyed) return;
       groups = res.groups || [];
     } catch {
       groups = [];
+    }
+  }
+
+  async function loadNodes() {
+    try {
+      const res = await api.listNodes();
+      if (destroyed) return;
+      clusterNodes = res.nodes || res || [];
+      applySelfMerge();
+    } catch {
+      clusterNodes = [];
     }
   }
 
@@ -705,6 +908,7 @@ apt-get update -y
           }
         })
       );
+      if (destroyed) return;
       metricsByVm = { ...metricsByVm, ...updates };
     } finally {
       sparklinesLoading = false;
@@ -772,7 +976,7 @@ apt-get update -y
     if (!confirmDeleteVm) return;
     confirmDeleteLoading = true;
     try {
-      await api.deleteVM(confirmDeleteVm.id);
+      await api.deleteVM(confirmDeleteVm.id, false, confirmDeleteVm.node, vmHv(confirmDeleteVm));
       toast.success(t('vms.deleted'));
       confirmDeleteOpen = false;
       confirmDeleteVm = null;
@@ -781,6 +985,30 @@ apt-get update -y
       toast.error(e.message);
     } finally {
       confirmDeleteLoading = false;
+    }
+  }
+
+  async function doMigrate() {
+    if (!migrateVm || !migrateDest) return;
+    migrateBusy = true;
+    try {
+      await api.migrateVM(
+        migrateVm.id,
+        migrateVm.node || 'local',
+        migrateDest,
+        migrateLive,
+        migrateSharedStorage
+      );
+      toast.success(
+        t('vms.migrated', { name: migrateVm.alias || migrateVm.name, node: migrateDest })
+      );
+      migrateOpen = false;
+      migrateVm = null;
+      await loadVMs();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      migrateBusy = false;
     }
   }
 
@@ -795,19 +1023,41 @@ apt-get update -y
     if (ids.length === 0) return;
     confirmBulkLoading = true;
     let succeeded = 0,
-      failed = 0;
+      failed = 0,
+      skipped = 0;
+    const vmNode = (id) => vms.find((v) => v.id === id)?.node;
+    // hv keeps an Incus instance on another member off the libvirt/SSH path.
+    const vmHvOf = (id) => vmHv(vms.find((v) => v.id === id));
+    const isPacemakerManaged = (id) => haManaged(vms.find((v) => v.id === id));
     try {
       for (const id of ids) {
+        if (isPacemakerManaged(id)) {
+          skipped++;
+          continue;
+        }
         try {
-          if (confirmBulkAction === 'start') await api.startVM(id);
-          else if (confirmBulkAction === 'shutdown') await api.shutdownVM(id);
-          else if (confirmBulkAction === 'forceoff') await api.forceOffVM(id);
-          else if (confirmBulkAction === 'delete') await api.deleteVM(id);
-          else if (confirmBulkAction === 'autostart-on') await api.setVMAutostart(id, true);
-          else if (confirmBulkAction === 'autostart-off') await api.setVMAutostart(id, false);
+          if (confirmBulkAction === 'start') await api.startVM(id, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'shutdown')
+            await api.shutdownVM(id, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'reboot') await api.rebootVM(id, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'suspend') await api.suspendVM(id, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'resume') await api.resumeVM(id, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'forceoff')
+            await api.forceOffVM(id, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'delete')
+            await api.deleteVM(id, false, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'autostart-on')
+            await api.setVMAutostart(id, true, vmNode(id), vmHvOf(id));
+          else if (confirmBulkAction === 'autostart-off')
+            await api.setVMAutostart(id, false, vmNode(id), vmHvOf(id));
           else if (confirmBulkAction === 'snapshot') {
             const snapName = 'bulk-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-            await api.createSnapshot(id, { name: snapName, description: 'Bulk snapshot' });
+            await api.createSnapshot(
+              id,
+              { name: snapName, description: 'Bulk snapshot' },
+              vmNode(id),
+              vmHvOf(id)
+            );
           }
           succeeded++;
         } catch (_) {
@@ -816,16 +1066,20 @@ apt-get update -y
       }
       const label =
         {
-          start: 'iniciadas',
-          shutdown: 'apagadas',
-          forceoff: 'apagadas forzosamente',
-          delete: 'eliminadas',
-          'autostart-on': 'autostart activado',
-          'autostart-off': 'autostart desactivado',
-          snapshot: 'instantáneas creadas',
-        }[confirmBulkAction] || 'procesadas';
-      if (succeeded) toast.success(`${succeeded} VM${succeeded !== 1 ? 's' : ''} ${label}`);
-      if (failed) toast.error(`${failed} failed`);
+          start: t('vms.bulkActions.start'),
+          shutdown: t('vms.bulkActions.shutdown'),
+          reboot: t('vms.bulkActions.reboot'),
+          suspend: t('vms.bulkActions.suspend'),
+          resume: t('vms.bulkActions.resume'),
+          forceoff: t('vms.bulkActions.forceoff'),
+          delete: t('vms.bulkActions.delete'),
+          'autostart-on': t('vms.bulkActions.autostartOn'),
+          'autostart-off': t('vms.bulkActions.autostartOff'),
+          snapshot: t('vms.bulkActions.snapshot'),
+        }[confirmBulkAction] || t('vms.bulkActions.processed');
+      if (succeeded) toast.success(t('vms.bulkActionSummary', { count: succeeded, action: label }));
+      if (failed) toast.error(t('vms.bulkActionFailed', { count: failed }));
+      if (skipped) toast.info(t('vms.bulkActionSkipped', { count: skipped }));
       confirmBulkOpen = false;
       selectedKeys = new SvelteSet();
       selectMode = false;
@@ -887,6 +1141,7 @@ apt-get update -y
     instCI = false;
     instCIUser = '';
     instCIPassword = '';
+    instCISudoNoPassword = false;
     instCIKey = '';
     instCIHostname = '';
     instLinked = false;
@@ -906,7 +1161,7 @@ apt-get update -y
       // are eligible. The backend has always accepted this field
       // (templates.go) — the dialog simply never sent it, so every
       // instantiation silently landed on the default pool.
-      instPoolOptions = deployablePools(pools, 'vm');
+      instPoolOptions = pools;
       instNetOptions = (nets.networks || nets || []).map((n) => ({
         name: n.name,
         type: n.mode || n.type || '',
@@ -934,33 +1189,34 @@ apt-get update -y
     }
     if (instCI) {
       if (!instCIUser.trim()) {
-        return ciFail('Username is required for cloud-init provisioning');
+        return ciFail(t('vmCreate.ciUserRequired'));
       }
       if (
         /^(root|daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|_apt|nobody|systemd-network|systemd-timesync|dhcpcd|messagebus|syslog|systemd-resolve|uuidd|tss|sshd|pollinate|tcpdump|landscape|fwupd-refresh|polkitd|sudo|adm|admin)$/i.test(
           instCIUser
         )
       ) {
-        return ciFail(
-          `"${instCIUser}" is a system group and would fail to provision; choose a different user name`
-        );
+        return ciFail(t('vmCreate.ciUserReserved'));
       }
-      if (!instCIPassword) {
-        return ciFail('Password is required for cloud-init provisioning');
-      }
-      if (instCIPassword.length < 6 || instCIPassword.length > 12) {
-        return ciFail('Password must be 6-12 characters');
-      }
+      const passwordError = getCloudInitPasswordErrorKey(instCIPassword);
+      if (passwordError) return ciFail(t(passwordError));
     }
     instSaving = true;
     try {
-      const data = { name: instName.trim(), network: instNet, linked: instLinked };
+      const sourceTemplate = instTemplates.find((template) => template.id === instTemplateId);
+      const isIncusTemplate = sourceTemplate?.hypervisor === 'incus';
+      const data = {
+        name: instName.trim(),
+        linked: !isIncusTemplate && instLinked,
+      };
+      if (!isIncusTemplate) data.network = instNet;
       // Empty means "server default", which the backend resolves.
       if (instPool) data.pool = instPool;
       if (instCI) {
         data.cloud_init = {
           user: instCIUser || undefined,
           password: instCIPassword || undefined,
+          sudo_no_password: instCISudoNoPassword,
           ssh_key: instCIKey || undefined,
           hostname: instCIHostname || undefined,
         };
@@ -1096,7 +1352,7 @@ apt-get update -y
   function scriptInputHandler(e) {
     if (e.target.value.trim() && !appForm.cloud_init_supported) {
       appForm.cloud_init_supported = true;
-      toast.info('Cloud-init activado automáticamente (los scripts lo requieren)');
+      toast.info(t('vms.cloudInitAutoEnabled'));
     }
   }
 
@@ -1104,7 +1360,7 @@ apt-get update -y
     try {
       const r = await api.getApplianceProvision(app.id);
       viewScriptApp = app;
-      viewScriptText = r.script || '(sin script de instalación)';
+      viewScriptText = r.script || t('vms.noProvisionScript');
       showScriptView = true;
     } catch (e) {
       toast.error(e.message);
@@ -1294,7 +1550,7 @@ apt-get update -y
       if (app.cloud_init_supported) {
         const user = (appCIUsers[app.id] || '').trim();
         const pass = appCIPasswords[app.id] || '';
-        if (!user) return ciFail('Username is required for cloud-init provisioning');
+        if (!user) return ciFail(t('vmCreate.ciUserRequired'));
         if (
           /^(root|daemon|bin|sys|sync|games|man|lp|mail|news|uucp|proxy|www-data|backup|list|irc|_apt|nobody|systemd-network|systemd-timesync|dhcpcd|messagebus|syslog|systemd-resolve|uuidd|tss|sshd|pollinate|tcpdump|landscape|fwupd-refresh|polkitd|sudo|adm|admin)$/i.test(
             user
@@ -1304,12 +1560,12 @@ apt-get update -y
             `"${user}" is a system group and would fail to provision; choose a different user name`
           );
         }
-        if (!pass) return ciFail('Password is required for cloud-init provisioning');
-        if (pass.length < 6) return ciFail('Password must be at least 6 characters');
-        if (pass.length > 12) return ciFail('Password must be at most 12 characters');
+        const passwordError = getCloudInitPasswordErrorKey(pass);
+        if (passwordError) return ciFail(t(passwordError));
         body.cloud_init = {
           user,
           password: pass,
+          sudo_no_password: appCISudoNoPassword[app.id] ?? false,
           hostname: vmName || app.id,
         };
       }
@@ -1331,7 +1587,7 @@ apt-get update -y
     } catch (e) {
       const msg = e.message || '';
       toast.error(msg);
-      if (/system group|password is required|at most 12/i.test(msg)) {
+      if (/system group|password is required|password must be at (?:least|most)/i.test(msg)) {
         appErrorTitle = 'Provisioning not possible';
         appErrorMessage = msg;
         showAppError = true;
@@ -1610,7 +1866,9 @@ apt-get update -y
 <div class="p-3 sm:p-5 w-full max-w-[1800px] mx-auto">
   <PageHeader
     title={t('vms.title')}
-    subtitle={`${vms.length} ${vms.length === 1 ? t('vms.machine') : t('vms.machines')}`}
+    subtitle={loading && vms.length === 0
+      ? t('common.loading')
+      : `${vms.length} ${vms.length === 1 ? t('vms.machine') : t('vms.machines')}${vms.length > 0 ? ` · ${runningVms.length} ${t('common.running')} · ${totalVcpus} vCPU · ${totalRamGB} GB RAM` : ''}${remoteLoading ? ` · ${t('vms.loadingOtherNodes')}` : ''}`}
   >
     {#snippet actions()}
       <!-- Gauge shape preference (rings vs bars). Per-browser, so the
@@ -1672,6 +1930,8 @@ apt-get update -y
     {/snippet}
   </PageHeader>
 
+  <HaReleasedList hideWhenEmpty onChanged={() => loadVMs()} />
+
   {#if !loading && vms.length > 0}
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
       <StatCard label={t('vms.fleetCpu')} value={`${lastVal(fleetCpu).toFixed(0)}%`}>
@@ -1718,6 +1978,36 @@ apt-get update -y
 
   <!-- Toolbar: kept on its own row so it never overlaps the title/subtitle -->
   <div class="flex flex-wrap items-center gap-2 mb-4">
+    <!-- View mode switcher: Cards Grid vs Compact Table -->
+    <div class="inline-flex items-center rounded-lg border border-border p-0.5 bg-muted/40">
+      <button
+        type="button"
+        onclick={() => setViewMode('grid')}
+        class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors {viewMode ===
+        'grid'
+          ? 'bg-card text-foreground shadow-xs border border-border'
+          : 'text-muted-foreground hover:text-foreground'}"
+        title={t('vms.viewGrid')}
+        aria-pressed={viewMode === 'grid'}
+      >
+        <LayoutGrid class="w-3.5 h-3.5" />
+        <span class="hidden sm:inline">{t('vms.viewGrid')}</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => setViewMode('table')}
+        class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors {viewMode ===
+        'table'
+          ? 'bg-card text-foreground shadow-xs border border-border'
+          : 'text-muted-foreground hover:text-foreground'}"
+        title={t('vms.viewTable')}
+        aria-pressed={viewMode === 'table'}
+      >
+        <List class="w-3.5 h-3.5" />
+        <span class="hidden sm:inline">{t('vms.viewTable')}</span>
+      </button>
+    </div>
+
     {#if auth.canMutate()}
       <button
         type="button"
@@ -1791,6 +2081,9 @@ apt-get update -y
         ? [
             { key: 'start', label: t('vms.start'), onClick: () => askBulk('start') },
             { key: 'shutdown', label: t('vms.shutdown'), onClick: () => askBulk('shutdown') },
+            { key: 'reboot', label: t('vms.reboot'), onClick: () => askBulk('reboot') },
+            { key: 'suspend', label: t('vms.suspend'), onClick: () => askBulk('suspend') },
+            { key: 'resume', label: t('vms.resume'), onClick: () => askBulk('resume') },
             { key: 'forceoff', label: t('vms.forceOff'), onClick: () => askBulk('forceoff') },
             {
               key: 'snapshot',
@@ -1834,13 +2127,13 @@ apt-get update -y
     }}
   />
 
-  <!-- v1.4 Fase 4: instance-type filter (PLAN-LXD 5.1), always visible -->
+  <!-- Filter bar: Instance Type, State, Clustering Nodes & Groups -->
   <div class="flex items-center gap-1.5 flex-wrap mb-4">
     {#each [{ v: 'all', l: t('vms.allTypes'), c: '' }, { v: 'vm', l: t('vms.typeVms'), c: '' }, { v: 'container', l: t('vms.typeContainers'), c: 'text-warning' }] as f (f.v)}
       <button
         onclick={() => (typeFilter = typeFilter === f.v ? 'all' : f.v)}
         class="text-xs px-2.5 py-1 rounded-full border transition-colors {typeFilter === f.v
-          ? 'border-foreground text-foreground bg-muted'
+          ? 'border-accent bg-accent/15 text-accent font-medium'
           : 'border-border text-muted-foreground hover:text-foreground'}"
       >
         <span class="inline-flex items-center gap-1">
@@ -1850,7 +2143,7 @@ apt-get update -y
             <Container class="w-3 h-3 {f.c}" />
           {/if}
           {f.l}
-          <span class="text-[10px] opacity-60"
+          <span class="text-[10px] font-normal"
             >({f.v === 'all'
               ? vms.length
               : f.v === 'container'
@@ -1860,58 +2153,165 @@ apt-get update -y
         </span>
       </button>
     {/each}
-  </div>
 
-  {#if groups.length > 0 || stateFilter !== 'all'}
-    <div class="flex items-center gap-1.5 flex-wrap mb-4">
-      <button
-        onclick={() => ((groupFilter = 'all'), (stateFilter = 'all'))}
-        class="text-xs px-2.5 py-1 rounded-full border transition-colors {groupFilter === 'all' &&
-        stateFilter === 'all'
-          ? 'border-accent bg-accent/15 text-accent'
-          : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
-      >
-        All <span class="text-[10px] opacity-60">({vms.length})</span>
-      </button>
-      {#each [{ v: 'running', c: 'bg-status-running', l: 'running' }, { v: 'shutoff', c: 'bg-status-shutoff', l: 'shutoff' }, { v: 'paused', c: 'bg-status-paused', l: 'paused' }, { v: 'crashed', c: 'bg-status-crashed', l: 'crashed' }] as s (s.v)}
+    <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
+
+    <button
+      onclick={() => (stateFilter = 'all')}
+      class="text-xs px-2.5 py-1 rounded-full border transition-colors {stateFilter === 'all'
+        ? 'border-foreground text-foreground bg-muted font-medium'
+        : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
+    >
+      {t('vms.allStates')} <span class="text-[10px] font-normal">({vms.length})</span>
+    </button>
+    {#each [{ v: 'running', c: 'bg-status-running', l: 'running' }, { v: 'shutoff', c: 'bg-status-shutoff', l: 'shutoff' }, { v: 'paused', c: 'bg-status-paused', l: 'paused' }, { v: 'crashed', c: 'bg-status-crashed', l: 'crashed' }] as s (s.v)}
+      {@const count = vms.filter((v) => v.state === s.v).length}
+      {#if count > 0 || stateFilter === s.v}
         <button
           onclick={() => (stateFilter = stateFilter === s.v ? 'all' : s.v)}
           class="text-xs px-2.5 py-1 rounded-full border transition-colors {stateFilter === s.v
-            ? 'border-foreground text-foreground bg-muted'
+            ? 'border-foreground text-foreground bg-muted font-medium'
             : 'border-border text-muted-foreground hover:text-foreground'}"
         >
           <span class="inline-block w-1.5 h-1.5 rounded-full mr-1.5 {s.c}"></span>
           {s.l}
-          <span class="text-[10px] opacity-60">({vms.filter((v) => v.state === s.v).length})</span>
+          <span class="text-[10px] font-normal">({count})</span>
         </button>
-      {/each}
-      {#if visibleGroups.length > 0}
-        <span class="text-xs text-muted-foreground mx-1">|</span>
-        {#each visibleGroups as g (g)}
+      {/if}
+    {/each}
+
+    {#if availableNodes.length > 1}
+      <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
+      <div role="group" aria-label={t('nodeSelf.nodeFilterAria')} class="contents">
+        <button
+          onclick={() => (nodeFilter = 'all')}
+          aria-pressed={nodeFilter === 'all'}
+          class="text-xs px-2.5 py-1 rounded-full border transition-colors {nodeFilter === 'all'
+            ? 'border-accent bg-accent/15 text-accent font-medium'
+            : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
+        >
+          <Server class="w-3 h-3 inline mr-1" />
+          {t('vms.allNodes')}
+        </button>
+        {#each availableNodes as nodeName (nodeName)}
+          {@const count = vms.filter((v) => nodeKey(v) === nodeName).length}
           <button
-            onclick={() => (groupFilter = groupFilter === g.name ? 'all' : g.name)}
-            class="text-xs px-2.5 py-1 rounded-full border transition-colors {groupFilter === g.name
-              ? 'border-foreground text-foreground'
-              : 'border-border text-muted-foreground hover:text-foreground'}"
-            style={groupFilter === g.name
-              ? `background-color: ${g.color}25; border-color: ${g.color};`
-              : ''}
+            onclick={() => (nodeFilter = nodeFilterKey === nodeName ? 'all' : nodeName)}
+            aria-pressed={nodeFilterKey === nodeName}
+            class="text-xs px-2.5 py-1 rounded-full border transition-colors {nodeFilterKey ===
+            nodeName
+              ? 'border-accent bg-accent/15 text-accent font-medium'
+              : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
           >
-            <span
-              class="inline-block w-1.5 h-1.5 rounded-full mr-1.5"
-              style="background-color: {g.color}"
-            ></span>
-            {g.name} <span class="text-[10px] opacity-60">({g.member_count})</span>
+            <Server class="w-3 h-3 inline mr-1 text-muted-foreground" />
+            {nodeDisplay(nodeName)}
+            {#if healthIssues.some((i) => i.name === nodeName)}
+              <!-- The banner already announces the issue; keeping it out of
+                   the chip's accessible name avoids "(Some nodes need
+                   attention)" inside the filter label (8.29 defect 5). -->
+              <span
+                class="inline-block w-1.5 h-1.5 rounded-full bg-warning ml-0.5"
+                title={t('remote.health.title')}
+                aria-hidden="true"
+              ></span>
+            {/if}
+            <span class="text-[10px] font-normal">({count})</span>
           </button>
         {/each}
+      </div>
+    {/if}
+
+    {#if availableNodes.length > 1 || vms.some((v) => v.managed === false)}
+      <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
+      <label class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+        <input type="checkbox" bind:checked={showUnmanaged} data-testid="show-unmanaged" />
+        {t('remote.list.showUnmanaged')}
+      </label>
+      {#if availableNodes.length > 1}
+        <label class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+          <input type="checkbox" bind:checked={groupByNode} data-testid="group-by-node" />
+          {t('remote.list.groupByNode')}
+        </label>
       {/if}
-    </div>
-  {/if}
+    {/if}
+
+    {#if visibleGroups.length > 0}
+      <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
+      {#each visibleGroups as g (g)}
+        <button
+          onclick={() => (groupFilter = groupFilter === g.name ? 'all' : g.name)}
+          class="text-xs px-2.5 py-1 rounded-full border transition-colors {groupFilter === g.name
+            ? 'border-foreground text-foreground font-medium'
+            : 'border-border text-muted-foreground hover:text-foreground'}"
+          style={groupFilter === g.name
+            ? `background-color: ${g.color}25; border-color: ${g.color};`
+            : ''}
+        >
+          <span
+            class="inline-block w-1.5 h-1.5 rounded-full mr-1.5"
+            style="background-color: {g.color}"
+          ></span>
+          {g.name} <span class="text-[10px] font-normal">({g.member_count})</span>
+        </button>
+      {/each}
+    {/if}
+  </div>
 
   {#if error}
     <Alert variant="error">{error}</Alert>
   {/if}
 
+  <NodeHealthBanner issues={healthIssues} hiddenWorkloads={haFold.byNode} />
+
+  {#if haMissing.length}
+    <div
+      role="status"
+      class="rounded-md border border-info/30 bg-info/10 p-3 text-sm text-foreground"
+      data-testid="ha-missing-notice"
+    >
+      <p class="font-semibold">{t('nodeSelf.haMissing.title')}</p>
+      <ul class="mt-1 space-y-1.5">
+        {#each haMissing as w (w.key)}
+          <li class="flex flex-wrap items-center gap-2" data-testid="ha-missing-{w.name}">
+            <span class="min-w-0 break-words"
+              >{t(`nodeSelf.haMissing.${w.reason}`, { name: w.name, node: w.node })}</span
+            >
+            {#if w.reason === 'not_registered'}
+              <button
+                type="button"
+                class="rounded border border-info/40 px-2 py-1 text-xs font-medium hover:bg-info/10"
+                onclick={() => navigate('/nodes')}>{t('nodeSelf.haMissing.addNode')}</button
+              >
+            {:else if w.reason === 'no_access'}
+              <button
+                type="button"
+                class="rounded border border-info/40 px-2 py-1 text-xs font-medium hover:bg-info/10"
+                onclick={() => navigate('/nodes', { query: { focus: 'access' } })}
+                >{t('nodeSelf.haMissing.setUpAccess')}</button
+              >
+            {:else if w.reason === 'offline' || w.reason === 'disabled'}
+              <button
+                type="button"
+                class="rounded border border-info/40 px-2 py-1 text-xs font-medium hover:bg-info/10"
+                onclick={() => navigate('/nodes')}>{t('nodeSelf.haMissing.openNodes')}</button
+              >
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
+  {#if remoteLoading}
+    <p
+      class="mb-3 flex items-center gap-2 text-xs text-muted-foreground"
+      role="status"
+      data-testid="vms-remote-loading"
+    >
+      <Spinner size="xs" />
+      {t('vms.loadingOtherNodesHint')}
+    </p>
+  {/if}
   {#if loading}
     <div class="flex items-center justify-center py-24"><Spinner size="lg" /></div>
   {:else if filteredVms.length === 0}
@@ -1952,446 +2352,849 @@ apt-get update -y
         aria-label={t('common.close')}
       ></button>
     {/if}
-    <div
-      class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-3.5"
-    >
-      {#each sortedVms as vm (vm.id)}
-        {@const isSelected = selectedKeys.has(vm.id)}
-        {@const metrics = metricsByVm[vm.id]}
-        {@const cpuPts = last30(metrics?.cpu?.points)}
-        {@const ramPts = last30(metrics?.ram?.points)}
-        {@const chip = provisionChip(vm.provision_method)}
-        {@const pinned = isPinned(vm.id)}
-        <div
-          role="button"
-          tabindex="0"
-          draggable={vmOrder.sortMode === 'custom' && !selectMode}
-          ondragstart={(e) => onCardDragStart(e, vm)}
-          ondragover={(e) => onCardDragOver(e, vm)}
-          ondrop={(e) => onCardDrop(e, vm)}
-          ondragend={onCardDragEnd}
-          onclick={() => {
-            if (selectMode) {
-              const next = new SvelteSet(selectedKeys);
-              if (next.has(vm.id)) next.delete(vm.id);
-              else next.add(vm.id);
-              selectedKeys = next;
-            } else {
-              navigate(`/vms/${vm.id}`);
-            }
-          }}
-          onkeydown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              if (!selectMode) navigate(`/vms/${vm.id}`);
-            }
-          }}
-          aria-pressed={selectMode ? isSelected : undefined}
-          class="group relative text-left border rounded-lg bg-card transition-[border-color,box-shadow,transform] duration-200 ease-out {menuFor ===
-          vm.id
-            ? 'z-50 ring-2 ring-accent/30 shadow-xl'
-            : 'z-0'} {(selectMode ? isSelected : false)
-            ? 'border-accent ring-1 ring-accent/40'
-            : 'border-border hover:border-border-hover hover:-translate-y-0.5 hover:shadow-md'} {draggedVmId ===
-          vm.id
-            ? 'opacity-40'
-            : ''} {dragOverVmId === vm.id
-            ? dragOverAfter
-              ? 'border-r-2 border-r-accent'
-              : 'border-l-2 border-l-accent'
-            : ''}"
-        >
-          <div
-            class="aspect-video w-full bg-gradient-to-br from-muted to-background relative overflow-hidden"
-          >
-            {#if vm.cover}
-              <img src={vm.cover} alt="" class="w-full h-full object-cover" />
-            {:else}
-              <div
-                class="absolute inset-0 flex items-center justify-center text-5xl font-bold text-muted-foreground/30 select-none"
+    {#if viewMode === 'table'}
+      <!-- Dense Enterprise Table View -->
+      <div class="border border-border/80 rounded-xl bg-card overflow-hidden shadow-xs">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr
+                class="border-b border-border bg-muted/40 text-muted-foreground font-medium select-none"
               >
-                {(vm.alias || vm.name).charAt(0).toUpperCase()}
-              </div>
-            {/if}
-            <div
-              class="absolute top-2 left-2 inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-black/50 text-white text-[10px] uppercase tracking-wider backdrop-blur"
-            >
-              <span class="w-1.5 h-1.5 rounded-full {stateDotClass(vm.state)}"></span>
-              {vm.state}
-            </div>
-            {#if !selectMode}
-              <button
-                type="button"
-                title={pinned ? t('vms.unpin') : t('vms.pin')}
-                onclick={(e) => {
-                  e.stopPropagation();
-                  togglePin(vm.id);
-                }}
-                class="absolute bottom-2 left-2 w-6 h-6 rounded-full flex items-center justify-center backdrop-blur transition-all {pinned
-                  ? 'bg-accent text-white opacity-100'
-                  : 'bg-black/40 text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/60'}"
-              >
-                <Icon name="pin" size={12} />
-              </button>
-            {/if}
-            <!-- v1.4 Fase 4: identity badge (PLAN-LXD 5.2) — top-right,
-                 shifts left of the select checkbox when in select mode -->
-            <div
-              class="absolute top-2 {selectMode
-                ? 'right-9'
-                : 'right-2'} inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] uppercase tracking-wider font-medium {computeTypeBadgeClass(
-                vm.type
-              )}"
-              title={isContainer(vm) ? 'Incus container' : 'KVM virtual machine'}
-            >
-              {#if isContainer(vm)}
-                <Container class="w-3 h-3" />
-              {:else}
-                <Cpu class="w-3 h-3" />
-              {/if}
-              {computeTypeLabel(vm.type)}
-            </div>
-            {#if selectMode}
-              <div
-                class="absolute top-2 right-2 w-5 h-5 rounded border-2 flex items-center justify-center transition-colors {isSelected
-                  ? 'bg-accent border-accent'
-                  : 'bg-black/40 border-white/70'}"
-              >
-                {#if isSelected}
-                  <svg
-                    class="w-3 h-3 text-white"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="3"
-                    viewBox="0 0 24 24"
-                    ><polyline
-                      points="5 12 10 17 19 7"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    /></svg
-                  >
+                {#if selectMode}
+                  <th class="w-10 px-3 py-2.5 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onchange={() =>
+                        allVisibleSelected ? (selectedKeys = new SvelteSet()) : selectAllVisible()}
+                      class="w-3.5 h-3.5 rounded border-border text-accent focus:ring-accent"
+                    />
+                  </th>
                 {/if}
-              </div>
-            {/if}
-          </div>
-          <div class="p-3 space-y-2">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                <div class="font-medium text-sm truncate min-w-0" title={vm.alias || vm.name}>
-                  {vm.alias || vm.name}
-                </div>
-                {#if vm.template}
-                  <span
-                    title={t('vms.templateBadgeTitle')}
-                    class="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wider border border-warning/40 bg-warning-subtle text-warning"
-                  >
-                    <Icon name="layers" size={9} />
-                    {t('vms.templateBadge')}
-                  </span>
-                {/if}
-              </div>
-              <div class="flex items-center gap-1.5 shrink-0">
-                {#if vm.state === 'running' && vmIps(vm).length}
-                  <span
-                    class="font-mono text-[10px] text-accent truncate max-w-[100px]"
-                    title={vmIps(vm).join(', ')}>{vmIps(vm)[0]}</span
-                  >
-                {/if}
-                <div class="relative shrink-0">
-                  <button
-                    type="button"
-                    aria-label={t('vms.quickActions')}
-                    class="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors {menuFor ===
-                    vm.id
-                      ? 'bg-muted text-foreground'
-                      : ''}"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      toggleMenu(vm.id);
-                    }}
-                  >
-                    <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
-                      <circle cx="5" cy="12" r="1.6" />
-                      <circle cx="12" cy="12" r="1.6" />
-                      <circle cx="19" cy="12" r="1.6" />
-                    </svg>
-                  </button>
-                      {#if menuFor === vm.id}
-                    <div
-                      role="menu"
-                      tabindex="-1"
-                      class="absolute right-0 top-full z-50 mt-1 w-48 rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl p-1 backdrop-blur-md"
-                      onclick={(e) => e.stopPropagation()}
-                      onkeydown={(e) => e.stopPropagation()}
+                <th class="px-3 py-2.5">{t('common.name')}</th>
+                <th class="px-3 py-2.5">{t('vms.nodeCol')}</th>
+                <th class="px-3 py-2.5">{t('common.status')}</th>
+                <th class="px-3 py-2.5">{t('networks.forwardMode')}</th>
+                <th class="px-3 py-2.5">IP</th>
+                <th class="px-3 py-2.5">vCPU / RAM</th>
+                <th class="px-3 py-2.5 min-w-[110px]">CPU / RAM %</th>
+                <th class="px-3 py-2.5 text-right">{t('common.actions')}</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-border/60">
+              {#each sortedVms as vm, vi (vm.id)}
+                {#if groupByNode && (vi === 0 || nodeKey(sortedVms[vi - 1]) !== nodeKey(vm))}
+                  {@const gname = nodeKey(vm)}
+                  <tr class="bg-muted/60" data-testid="node-group-header">
+                    <th
+                      scope="colgroup"
+                      colspan={selectMode ? 9 : 8}
+                      class="px-3 py-1.5 text-left text-xs font-semibold text-foreground"
                     >
-                      {#if snapMenuFor === vm.id}
-                        <!-- Revert-to-snapshot submenu: lazy-loaded list -->
+                      <span class="inline-flex items-center gap-2">
+                        <Server class="w-3 h-3" />
+                        {nodeDisplay(gname)}
+                        <span class="font-normal text-muted-foreground"
+                          >{t('remote.list.groupCount', {
+                            count: sortedVms.filter((x) => nodeKey(x) === gname).length,
+                          })}</span
+                        >
+                        <span class="font-normal text-muted-foreground"
+                          >· {healthText(healthOf(vm))}</span
+                        >
+                      </span>
+                    </th>
+                  </tr>
+                {/if}
+                {@const isSelected = selectedKeys.has(vm.id)}
+                {@const metrics = metricsByVm[vm.id]}
+                {@const cpuPts = last30(metrics?.cpu?.points)}
+                {@const ramPts = last30(metrics?.ram?.points)}
+                {@const cpuNow = cpuPts.length ? Math.round(cpuPts[cpuPts.length - 1].v) : 0}
+                {@const ramNow = ramPts.length ? Math.round(ramPts[ramPts.length - 1].v) : 0}
+                {@const primaryIp = vmIps(vm)[0]}
+                {@const pinned = isPinned(vm.id)}
+                <tr
+                  class="group hover:bg-muted/30 transition-colors {isSelected
+                    ? 'bg-accent/5'
+                    : ''} cursor-pointer"
+                  onclick={() => {
+                    if (selectMode) {
+                      const next = new SvelteSet(selectedKeys);
+                      if (next.has(vm.id)) next.delete(vm.id);
+                      else next.add(vm.id);
+                      selectedKeys = next;
+                    } else {
+                      navigate(`/vms/${vm.id}`, { query: vmQuery(vm) });
+                    }
+                  }}
+                >
+                  {#if selectMode}
+                    <td class="w-10 px-3 py-2.5 text-center" onclick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onchange={() => {
+                          const next = new SvelteSet(selectedKeys);
+                          if (next.has(vm.id)) next.delete(vm.id);
+                          else next.add(vm.id);
+                          selectedKeys = next;
+                        }}
+                        class="w-3.5 h-3.5 rounded border-border text-accent focus:ring-accent"
+                      />
+                    </td>
+                  {/if}
+                  <td class="px-3 py-2.5">
+                    <div class="flex items-center gap-2">
+                      <div
+                        class="w-6 h-6 rounded bg-muted/80 flex items-center justify-center font-bold text-xs text-muted-foreground shrink-0 select-none"
+                      >
+                        {(vm.alias || vm.name).charAt(0).toUpperCase()}
+                      </div>
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            class="font-semibold text-foreground truncate max-w-[180px] sm:max-w-[220px]"
+                          >
+                            {vm.alias || vm.name}
+                          </span>
+                          {#if vm.alias}
+                            <span
+                              class="text-[11px] text-muted-foreground font-mono truncate max-w-[100px]"
+                            >
+                              ({vm.name})
+                            </span>
+                          {/if}
+                          {#if haManaged(vm)}
+                            <span
+                              class="shrink-0 rounded border border-warning/40 bg-warning-subtle px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warning"
+                              title={t('vms.pacemakerManaged')}
+                            >
+                              {t('vms.pacemakerBadge')}
+                            </span>
+                          {/if}
+                          <span
+                            class="shrink-0"
+                            role="presentation"
+                            onclick={(e) => e.stopPropagation()}
+                            onkeydown={(e) => e.stopPropagation()}
+                          >
+                            <HaToggle {vm} compact onChanged={() => loadVMs()} />
+                          </span>
+                          {#if pinned}
+                            <Icon name="pin" size={11} class="text-accent shrink-0" />
+                          {/if}
+                          {#if vm.template}
+                            <span
+                              class="px-1 py-0.2 rounded text-[10px] font-semibold uppercase tracking-wider bg-warning-subtle text-warning border border-warning/30"
+                            >
+                              {t('vms.templateBadge')}
+                            </span>
+                          {/if}
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <VmNodeCell
+                      {vm}
+                      nodeLabel={nodeKey(vm)}
+                      health={healthOf(vm)}
+                      onToggleManaged={toggleManaged}
+                    />
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <span
+                      class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-muted/50 border border-border/50"
+                    >
+                      <span class="w-1.5 h-1.5 rounded-full {stateDotClass(vm.state)}"></span>
+                      {vm.state}
+                    </span>
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <span
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] uppercase tracking-wider font-medium {computeTypeBadgeClass(
+                        vm.type
+                      )}"
+                    >
+                      {#if isContainer(vm)}
+                        <Container class="w-2.5 h-2.5" />
+                      {:else}
+                        <Cpu class="w-2.5 h-2.5" />
+                      {/if}
+                      {computeTypeLabel(vm.type)}
+                    </span>
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap" onclick={(e) => e.stopPropagation()}>
+                    {#if vm.state === 'running' && primaryIp}
+                      <button
+                        type="button"
+                        onclick={(e) => copyIp(primaryIp, e)}
+                        class="inline-flex items-center gap-1 font-mono text-[11px] text-accent hover:text-accent-hover bg-accent/10 hover:bg-accent/20 px-1.5 py-0.5 rounded transition-colors"
+                        title="{t('vms.copyIp')}: {vmIps(vm).join(', ')}"
+                      >
+                        {#if copiedIp === primaryIp}
+                          <Check class="w-2.5 h-2.5 text-success" />
+                          <span class="text-success text-[10px]">{t('vms.ipCopied')}</span>
+                        {:else}
+                          <span class="tnum">{primaryIp}</span>
+                          <Copy class="w-2.5 h-2.5 opacity-60" />
+                        {/if}
+                      </button>
+                    {:else}
+                      <span class="text-xs text-muted-foreground/60">—</span>
+                    {/if}
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap text-muted-foreground text-[11px] tnum">
+                    {vm.vcpus} vCPU · {formatRAM(vm.ram_mb)}
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    {#if vm.state === 'running'}
+                      <div class="space-y-1 w-24">
+                        <div
+                          class="flex items-center justify-between text-[10px] text-muted-foreground font-mono tnum"
+                        >
+                          <span>CPU {cpuNow}%</span>
+                          <span>RAM {ramNow}%</span>
+                        </div>
+                        <div
+                          class="h-1.5 w-full bg-muted rounded-full overflow-hidden flex gap-0.5"
+                        >
+                          <div
+                            class="h-full bg-accent rounded-full transition-all duration-300"
+                            style="width: {Math.min(100, Math.max(0, cpuNow))}%"
+                          ></div>
+                        </div>
+                      </div>
+                    {:else}
+                      <span class="text-[11px] text-muted-foreground/50">—</span>
+                    {/if}
+                  </td>
+                  <td
+                    class="px-3 py-2.5 text-right whitespace-nowrap"
+                    onclick={(e) => e.stopPropagation()}
+                  >
+                    <div class="inline-flex items-center gap-1 justify-end">
+                      {#if vm.state === 'running'}
                         <button
                           type="button"
-                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2 text-muted-foreground"
-                          onclick={() => (snapMenuFor = null)}
+                          onclick={() => navigate(`/vms/${vm.id}`, { query: vmQuery(vm) })}
+                          class="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                          title={t('vms.openConsole')}
                         >
-                          <Icon name="chevronLeft" size={14} />
-                          {t('vms.snapBackToActions')}
+                          <SquareTerminal class="w-3.5 h-3.5" />
                         </button>
-                        <div class="my-1 border-t border-border/60"></div>
-                        {#if snapListLoading}
-                          <div class="px-2 py-1.5 text-xs text-muted-foreground flex items-center gap-2">
-                            <Spinner class="w-3.5 h-3.5" />
-                            {t('common.loading')}
-                          </div>
-                        {:else if snapList.length === 0}
-                          <div class="px-2 py-1.5 text-xs text-muted-foreground">
-                            {t('vmDetail.noSnapshots')}
-                          </div>
-                        {:else}
-                          {#each snapList as s (s.name)}
+                      {/if}
+                      <div class="relative shrink-0">
+                        <button
+                          type="button"
+                          aria-label={t('vms.quickActions')}
+                          class="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors {menuFor ===
+                          vm.id
+                            ? 'bg-muted text-foreground'
+                            : ''}"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            toggleMenu(vm.id);
+                          }}
+                        >
+                          <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                            <circle cx="5" cy="12" r="1.6" />
+                            <circle cx="12" cy="12" r="1.6" />
+                            <circle cx="19" cy="12" r="1.6" />
+                          </svg>
+                        </button>
+                        {#if menuFor === vm.id}
+                          <div
+                            role="menu"
+                            tabindex="-1"
+                            class="absolute right-0 top-full z-50 mt-1 w-48 rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl p-1 backdrop-blur-md"
+                            onclick={(e) => e.stopPropagation()}
+                            onkeydown={(e) => e.stopPropagation()}
+                          >
+                            {#if auth.canMutate()}
+                              {#if haManaged(vm)}
+                                <p class="w-full px-2 py-1.5 text-xs text-muted-foreground">
+                                  {t('haWorkloads.lockedByHa')}
+                                </p>
+                              {:else if vm.state === 'shutoff' && !vm.template}
+                                <button
+                                  type="button"
+                                  class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                                  disabled={memberOffline(vm) || quickBusy === `${vm.id}:start`}
+                                  onclick={() => quickAction(vm, 'start')}
+                                >
+                                  {#if quickBusy === `${vm.id}:start`}<Spinner
+                                      class="w-3.5 h-3.5"
+                                    />{/if}
+                                  <span class="w-1.5 h-1.5 rounded-full bg-success"></span>
+                                  {quickBusy === `${vm.id}:start`
+                                    ? t('vms.starting')
+                                    : t('vms.start')}
+                                </button>
+                              {:else if vm.state !== 'shutoff'}
+                                <button
+                                  type="button"
+                                  class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                                  disabled={memberOffline(vm) || quickBusy === `${vm.id}:shutdown`}
+                                  onclick={() => quickAction(vm, 'shutdown')}
+                                >
+                                  {#if quickBusy === `${vm.id}:shutdown`}<Spinner
+                                      class="w-3.5 h-3.5"
+                                    />{/if}
+                                  <span class="w-1.5 h-1.5 rounded-full bg-warning"></span>
+                                  {t('vms.shutdown')}
+                                </button>
+                                <button
+                                  type="button"
+                                  class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted text-destructive flex items-center gap-2"
+                                  disabled={memberOffline(vm) || quickBusy === `${vm.id}:forceoff`}
+                                  onclick={() => quickAction(vm, 'forceoff')}
+                                >
+                                  {#if quickBusy === `${vm.id}:forceoff`}<Spinner
+                                      class="w-3.5 h-3.5"
+                                    />{/if}
+                                  <span class="w-1.5 h-1.5 rounded-full bg-destructive"></span>
+                                  {t('vms.forceOff')}
+                                </button>
+                              {/if}
+                            {/if}
+                            {#if !isContainer(vm)}
+                              <button
+                                type="button"
+                                class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                                onclick={() => quickAction(vm, 'console')}
+                              >
+                                <Icon name="monitor" size={14} />
+                                {t('vms.openConsole')}
+                              </button>
+                            {/if}
                             <button
                               type="button"
-                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2 min-w-0"
-                              title={s.name}
-                              onclick={() =>
-                                snapMenuMode === 'clone'
-                                  ? askCloneFromSnapshot(vm, s)
-                                  : askRevertSnapshot(vm, s)}
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                              onclick={() => quickAction(vm, 'serial')}
                             >
-                              <Icon name="camera" size={14} class="shrink-0" />
-                              <span class="truncate min-w-0">{s.name}</span>
-                              {#if snapMenuMode === 'clone'}
-                                <Icon name="copy" size={13} class="ml-auto shrink-0 text-muted-foreground" />
-                              {/if}
+                              <Icon name="terminal" size={14} />
+                              {isContainer(vm) ? 'Terminal Web (xterm)' : 'Serial Console'}
                             </button>
-                          {/each}
+                            <button
+                              type="button"
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                              onclick={() =>
+                                navigate(`/vms/${vm.id}?tab=hardware`, {
+                                  query: { node: vm.node },
+                                })}
+                            >
+                              <Icon name="settings" size={14} />
+                              {t('vmDetail.hardware')}
+                            </button>
+                            {#if !isContainer(vm)}
+                              <button
+                                type="button"
+                                class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                                onclick={() =>
+                                  navigate(`/vms/${vm.id}?tab=snapshots`, {
+                                    query: { node: vm.node },
+                                  })}
+                              >
+                                <Icon name="camera" size={14} />
+                                {t('vmDetail.snapshots')}
+                              </button>
+                            {/if}
+                            <button
+                              type="button"
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                              onclick={() => togglePin(vm.id)}
+                            >
+                              <Icon name="pin" size={14} />
+                              {isPinned(vm.id) ? t('vms.unpin') : t('vms.pin')}
+                            </button>
+                            {#if auth.canMutate()}
+                              <button
+                                type="button"
+                                class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                                disabled={memberOffline(vm) || quickBusy === `${vm.id}:clone`}
+                                onclick={() => quickAction(vm, 'clone')}
+                              >
+                                {#if quickBusy === `${vm.id}:clone`}<Spinner
+                                    class="w-3.5 h-3.5"
+                                  />{/if}
+                                <Icon name="copy" size={14} />
+                                {t('vms.clone')}
+                              </button>
+                            {/if}
+                            <button
+                              type="button"
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                              onclick={() => navigate(`/vms/${vm.id}`, { query: vmQuery(vm) })}
+                            >
+                              <Icon name="external-link" size={14} />
+                              {t('vms.details')}
+                            </button>
+                          </div>
                         {/if}
-                      {:else}
-                      {#if auth.canMutate()}
-                        {#if vm.state === 'shutoff' && !vm.template}
-                          <button
-                            type="button"
-                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                            disabled={quickBusy === `${vm.id}:start`}
-                            onclick={() => quickAction(vm, 'start')}
-                          >
-                            {#if quickBusy === `${vm.id}:start`}<Spinner class="w-3.5 h-3.5" />{/if}
-                            <span class="w-1.5 h-1.5 rounded-full bg-success"></span>
-                            {quickBusy === `${vm.id}:start` ? t('vms.starting') : t('vms.start')}
-                          </button>
-                        {:else if vm.state !== 'shutoff'}
-                          <button
-                            type="button"
-                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                            disabled={quickBusy === `${vm.id}:shutdown`}
-                            onclick={() => quickAction(vm, 'shutdown')}
-                          >
-                            {#if quickBusy === `${vm.id}:shutdown`}<Spinner
-                                class="w-3.5 h-3.5"
-                              />{/if}
-                            <span class="w-1.5 h-1.5 rounded-full bg-warning"></span>
-                            {t('vms.shutdown')}
-                          </button>
-                          <button
-                            type="button"
-                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted text-destructive flex items-center gap-2"
-                            disabled={quickBusy === `${vm.id}:forceoff`}
-                            onclick={() => quickAction(vm, 'forceoff')}
-                          >
-                            {#if quickBusy === `${vm.id}:forceoff`}<Spinner
-                                class="w-3.5 h-3.5"
-                              />{/if}
-                            <span class="w-1.5 h-1.5 rounded-full bg-destructive"></span>
-                            {t('vms.forceOff')}
-                          </button>
-                        {/if}
-                      {/if}
-                      {#if !isContainer(vm)}
-                        <button
-                          type="button"
-                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                          onclick={() => quickAction(vm, 'console')}
-                        >
-                          <Icon name="monitor" size={14} />
-                          {t('vms.openConsole')}
-                        </button>
-                      {/if}
-                      <button
-                        type="button"
-                        class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                        onclick={() => quickAction(vm, 'serial')}
-                      >
-                        <Icon name="terminal" size={14} />
-                        {isContainer(vm) ? 'Terminal Web (xterm)' : 'Serial Console'}
-                      </button>
-                      <button
-                        type="button"
-                        class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                        onclick={() => navigate(`/vms/${vm.id}?tab=hardware`)}
-                      >
-                        <Icon name="settings" size={14} />
-                        {t('vmDetail.hardware')}
-                      </button>
-                      <button
-                        type="button"
-                        class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                        onclick={() => navigate(`/vms/${vm.id}?tab=snapshots`)}
-                      >
-                        <Icon name="camera" size={14} />
-                        {t('vmDetail.snapshots')}
-                      </button>
-                      {#if auth.canMutate()}
-                        <button
-                          type="button"
-                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                          disabled={quickBusy === `${vm.id}:snapshot`}
-                          onclick={() => quickAction(vm, 'snapshot')}
-                        >
-                          {#if quickBusy === `${vm.id}:snapshot`}<Spinner
-                              class="w-3.5 h-3.5"
-                            />{/if}
-                          <Icon name="camera" size={14} />
-                          {t('vms.takeSnapshot')}
-                        </button>
-                        <button
-                          type="button"
-                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                          title={t('vms.revertToSnapshot')}
-                          onclick={() => openSnapSubmenu(vm)}
-                        >
-                          <Icon name="rotateCcw" size={14} />
-                          {t('vms.revertToSnapshot')}
-                        </button>
-                        <button
-                          type="button"
-                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2 {vm.state !==
-                          'shutoff'
-                            ? 'opacity-50 cursor-not-allowed'
-                            : ''}"
-                          disabled={vm.state !== 'shutoff' || quickBusy === `${vm.id}:snapClone`}
-                          title={vm.state !== 'shutoff'
-                            ? t('vms.cloneFromSnapshotRunningHint')
-                            : t('vms.cloneFromSnapshot')}
-                          onclick={() => openSnapSubmenu(vm, 'clone')}
-                        >
-                          <Icon name="copy" size={14} />
-                          {t('vms.cloneFromSnapshot')}
-                        </button>
-                        <button
-                          type="button"
-                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                          disabled={quickBusy === `${vm.id}:clone`}
-                          onclick={() => quickAction(vm, 'clone')}
-                        >
-                          {#if quickBusy === `${vm.id}:clone`}<Spinner class="w-3.5 h-3.5" />{/if}
-                          <Icon name="copy" size={14} />
-                          {t('vms.clone')}
-                        </button>
-                        <button
-                          type="button"
-                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                          onclick={() => openAssignGroupForVm(vm)}
-                        >
-                          <Icon name="tag" size={14} />
-                          {t('vms.assignToGroup')}
-                        </button>
-                        {#if vm.state === 'shutoff'}
-                          <button
-                            type="button"
-                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                            disabled={quickBusy === `${vm.id}:template`}
-                            onclick={() => quickAction(vm, 'template')}
-                          >
-                            {#if quickBusy === `${vm.id}:template`}<Spinner
-                                class="w-3.5 h-3.5"
-                              />{/if}
-                            <Icon name="box" size={14} />
-                            {t('vms.makeTemplateShort')}
-                          </button>
-                        {/if}
-                      {/if}
-                      <button
-                        type="button"
-                        class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
-                        onclick={() => navigate(`/vms/${vm.id}`)}
-                      >
-                        <Icon name="external-link" size={14} />
-                        {t('vms.details')}
-                      </button>
-                      {/if}
+                      </div>
                     </div>
-                  {/if}
-                </div>
-              </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {:else}
+      <div
+        class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6 gap-3.5"
+      >
+        {#each sortedVms as vm, vi (vm.id)}
+          {#if groupByNode && (vi === 0 || nodeKey(sortedVms[vi - 1]) !== nodeKey(vm))}
+            <div
+              class="col-span-full flex items-center gap-2 pt-2 text-xs font-semibold text-foreground"
+              role="heading"
+              aria-level="3"
+              data-testid="node-group-header"
+            >
+              <Server class="w-3 h-3" />
+              {nodeDisplay(nodeKey(vm))}
+              <span class="font-normal text-muted-foreground"
+                >{t('remote.list.groupCount', {
+                  count: sortedVms.filter((x) => nodeKey(x) === nodeKey(vm)).length,
+                })} · {healthText(healthOf(vm))}</span
+              >
             </div>
-            <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground tnum">
-              <span class="flex items-center gap-1.5 min-w-0">
-                <span class="truncate min-w-0">{vm.vcpus} vCPU · {formatRAM(vm.ram_mb)}</span>
-                {#if vmDiskGB(vm)}
-                  <span class="inline-flex items-center gap-1 shrink-0">
-                    <HardDrive class="w-3 h-3" />
-                    {vmDiskGB(vm)} GB
-                  </span>
-                {/if}
-                <!-- v1.4 Fase 4: tertiary provisioning chip (PLAN-LXD 5.2) -->
-                {#if chip}
-                  <span
-                    class="inline-flex items-center gap-1 shrink-0 text-muted-foreground/70"
-                    title={`Provisioning: ${chip.label}`}
-                  >
-                    {#if chip.icon === 'cloud-cog'}
-                      <CloudCog class="w-3 h-3" />
-                    {:else if chip.icon === 'square-terminal'}
-                      <SquareTerminal class="w-3 h-3" />
-                    {:else}
-                      <Box class="w-3 h-3" />
-                    {/if}
-                  </span>
-                {/if}
-              </span>
-            </div>
-            {#if vm.state === 'running' && (cpuPts.length > 0 || ramPts.length > 0)}
-              {@const cpuNow = cpuPts.length ? cpuPts[cpuPts.length - 1].v : 0}
-              {@const ramNow = ramPts.length ? ramPts[ramPts.length - 1].v : 0}
-              {#if gaugeStyle.mode === 'radial'}
-                <!-- Rings read faster across a grid of cards; the
-                     sparkline history stays available on the detail
-                     page, so it's dropped here to keep the card compact. -->
-                <div
-                  class="flex items-center justify-around gap-2 pt-1.5 border-t border-border/50"
-                >
-                  <Gauge value={cpuNow} label={t('vms.cpu')} size={46} />
-                  <Gauge value={ramNow} label={t('common.ram')} size={46} />
-                </div>
+          {/if}
+          {@const isSelected = selectedKeys.has(vm.id)}
+          {@const metrics = metricsByVm[vm.id]}
+          {@const cpuPts = last30(metrics?.cpu?.points)}
+          {@const ramPts = last30(metrics?.ram?.points)}
+          {@const chip = provisionChip(vm.provision_method)}
+          {@const pinned = isPinned(vm.id)}
+          <div
+            role="button"
+            tabindex="0"
+            draggable={vmOrder.sortMode === 'custom' && !selectMode}
+            ondragstart={(e) => onCardDragStart(e, vm)}
+            ondragover={(e) => onCardDragOver(e, vm)}
+            ondrop={(e) => onCardDrop(e, vm)}
+            ondragend={onCardDragEnd}
+            onclick={() => {
+              if (selectMode) {
+                const next = new SvelteSet(selectedKeys);
+                if (next.has(vm.id)) next.delete(vm.id);
+                else next.add(vm.id);
+                selectedKeys = next;
+              } else {
+                navigate(`/vms/${vm.id}`, { query: vmQuery(vm) });
+              }
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                if (!selectMode) navigate(`/vms/${vm.id}`, { query: vmQuery(vm) });
+              }
+            }}
+            aria-pressed={selectMode ? isSelected : undefined}
+            class="group relative text-left border rounded-lg bg-card transition-[border-color,box-shadow,transform] duration-200 ease-out {menuFor ===
+            vm.id
+              ? 'z-50 ring-2 ring-accent/30 shadow-xl'
+              : 'z-0'} {(selectMode ? isSelected : false)
+              ? 'border-accent ring-1 ring-accent/40'
+              : 'border-border hover:border-border-hover hover:-translate-y-0.5 hover:shadow-md'} {draggedVmId ===
+            vm.id
+              ? 'opacity-40'
+              : ''} {dragOverVmId === vm.id
+              ? dragOverAfter
+                ? 'border-r-2 border-r-accent'
+                : 'border-l-2 border-l-accent'
+              : ''}"
+          >
+            <div
+              class="aspect-video w-full bg-gradient-to-br from-muted to-background relative overflow-hidden"
+            >
+              {#if vm.cover}
+                <img src={vm.cover} alt="" class="w-full h-full object-cover" />
               {:else}
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 border-t border-border/50">
-                  <div>
-                    <Gauge value={cpuNow} label={t('vms.cpu')} variant="linear" />
-                    <Chart
-                      points={cpuPts}
-                      yMax={100}
-                      width={80}
-                      height={18}
-                      strokeWidth={1}
-                      fillOpacity={0.2}
-                    />
-                  </div>
-                  <div>
-                    <Gauge value={ramNow} label={t('common.ram')} variant="linear" />
-                    <Chart
-                      points={ramPts}
-                      yMax={100}
-                      width={80}
-                      height={18}
-                      strokeWidth={1}
-                      fillOpacity={0.2}
-                      color="var(--success)"
-                    />
-                  </div>
+                <div
+                  class="absolute inset-0 flex items-center justify-center text-5xl font-bold text-muted-foreground/30 select-none"
+                  aria-hidden="true"
+                >
+                  {(vm.alias || vm.name).charAt(0).toUpperCase()}
                 </div>
               {/if}
-            {/if}
+              <div
+                class="absolute top-2 left-2 inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] uppercase tracking-wider backdrop-blur"
+              >
+                <span class="w-1.5 h-1.5 rounded-full {stateDotClass(vm.state)}"></span>
+                {vm.state}
+              </div>
+              {#if !selectMode}
+                <button
+                  type="button"
+                  title={pinned ? t('vms.unpin') : t('vms.pin')}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    togglePin(vm.id);
+                  }}
+                  class="absolute bottom-2 left-2 w-6 h-6 rounded-full flex items-center justify-center backdrop-blur transition-all {pinned
+                    ? 'bg-accent text-white opacity-100'
+                    : 'bg-black/40 text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/60'}"
+                >
+                  <Icon name="pin" size={12} />
+                </button>
+              {/if}
+              <!-- v1.4 Fase 4: identity badge (PLAN-LXD 5.2) — top-right,
+                 shifts left of the select checkbox when in select mode -->
+              <div
+                class="absolute top-2 {selectMode
+                  ? 'right-9'
+                  : 'right-2'} inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] uppercase tracking-wider font-medium {computeTypeBadgeClass(
+                  vm.type
+                )}"
+                title={isContainer(vm) ? 'Incus container' : 'KVM virtual machine'}
+              >
+                {#if isContainer(vm)}
+                  <Container class="w-3 h-3" />
+                {:else}
+                  <Cpu class="w-3 h-3" />
+                {/if}
+                {computeTypeLabel(vm.type)}
+              </div>
+              {#if selectMode}
+                <div
+                  class="absolute top-2 right-2 w-5 h-5 rounded border-2 flex items-center justify-center transition-colors {isSelected
+                    ? 'bg-accent border-accent'
+                    : 'bg-black/40 border-white/70'}"
+                >
+                  {#if isSelected}
+                    <svg
+                      class="w-3 h-3 text-white"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="3"
+                      viewBox="0 0 24 24"
+                      ><polyline
+                        points="5 12 10 17 19 7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      /></svg
+                    >
+                  {/if}
+                </div>
+              {/if}
+            </div>
+            <div class="p-3 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                  <div class="font-medium text-sm truncate min-w-0" title={vm.alias || vm.name}>
+                    {vm.alias || vm.name}
+                  </div>
+                  {#if haManaged(vm)}
+                    <span
+                      class="shrink-0 rounded border border-warning/40 bg-warning-subtle px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warning"
+                      title={t('vms.pacemakerManaged')}
+                    >
+                      {t('vms.pacemakerBadge')}
+                    </span>
+                  {/if}
+                  <span
+                    class="shrink-0"
+                    role="presentation"
+                    onclick={(e) => e.stopPropagation()}
+                    onkeydown={(e) => e.stopPropagation()}
+                  >
+                    <HaToggle {vm} compact onChanged={() => loadVMs()} />
+                  </span>
+                  {#if vm.template}
+                    <span
+                      title={t('vms.templateBadgeTitle')}
+                      class="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider border border-warning/40 bg-warning-subtle text-warning"
+                    >
+                      <Icon name="layers" size={9} />
+                      {t('vms.templateBadge')}
+                    </span>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  {#if vm.state === 'running' && vmIps(vm).length}
+                    {@const primaryIp = vmIps(vm)[0]}
+                    <button
+                      type="button"
+                      onclick={(e) => copyIp(primaryIp, e)}
+                      class="group/ip inline-flex items-center gap-1 font-mono text-[10px] text-accent hover:text-accent-hover bg-accent/10 hover:bg-accent/20 px-1.5 py-0.5 rounded transition-colors"
+                      title="{t('vms.copyIp')}: {vmIps(vm).join(', ')}"
+                    >
+                      {#if copiedIp === primaryIp}
+                        <Check class="w-2.5 h-2.5 text-success" />
+                        <span class="text-success">{t('vms.ipCopied')}</span>
+                      {:else}
+                        <span class="truncate max-w-[85px]">{primaryIp}</span>
+                        <Copy
+                          class="w-2.5 h-2.5 opacity-60 group-hover/ip:opacity-100 transition-opacity"
+                        />
+                      {/if}
+                    </button>
+                  {/if}
+                  <div class="relative shrink-0">
+                    <button
+                      type="button"
+                      aria-label={t('vms.quickActions')}
+                      class="p-1 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors {menuFor ===
+                      vm.id
+                        ? 'bg-muted text-foreground'
+                        : ''}"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        toggleMenu(vm.id);
+                      }}
+                    >
+                      <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                        <circle cx="5" cy="12" r="1.6" />
+                        <circle cx="12" cy="12" r="1.6" />
+                        <circle cx="19" cy="12" r="1.6" />
+                      </svg>
+                    </button>
+                    {#if menuFor === vm.id}
+                      <div
+                        role="menu"
+                        tabindex="-1"
+                        class="absolute right-0 top-full z-50 mt-1 w-48 rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl p-1 backdrop-blur-md"
+                        onclick={(e) => e.stopPropagation()}
+                        onkeydown={(e) => e.stopPropagation()}
+                      >
+                        {#if auth.canMutate()}
+                          {#if haManaged(vm)}
+                            <p class="w-full px-2 py-1.5 text-xs text-muted-foreground">
+                              {t('haWorkloads.lockedByHa')}
+                            </p>
+                          {:else if vm.state === 'shutoff' && !vm.template}
+                            <button
+                              type="button"
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                              disabled={memberOffline(vm) || quickBusy === `${vm.id}:start`}
+                              onclick={() => quickAction(vm, 'start')}
+                            >
+                              {#if quickBusy === `${vm.id}:start`}<Spinner
+                                  class="w-3.5 h-3.5"
+                                />{/if}
+                              <span class="w-1.5 h-1.5 rounded-full bg-success"></span>
+                              {quickBusy === `${vm.id}:start` ? t('vms.starting') : t('vms.start')}
+                            </button>
+                          {:else if vm.state !== 'shutoff'}
+                            <button
+                              type="button"
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                              disabled={memberOffline(vm) || quickBusy === `${vm.id}:shutdown`}
+                              onclick={() => quickAction(vm, 'shutdown')}
+                            >
+                              {#if quickBusy === `${vm.id}:shutdown`}<Spinner
+                                  class="w-3.5 h-3.5"
+                                />{/if}
+                              <span class="w-1.5 h-1.5 rounded-full bg-warning"></span>
+                              {t('vms.shutdown')}
+                            </button>
+                            <button
+                              type="button"
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted text-destructive flex items-center gap-2"
+                              disabled={memberOffline(vm) || quickBusy === `${vm.id}:forceoff`}
+                              onclick={() => quickAction(vm, 'forceoff')}
+                            >
+                              {#if quickBusy === `${vm.id}:forceoff`}<Spinner
+                                  class="w-3.5 h-3.5"
+                                />{/if}
+                              <span class="w-1.5 h-1.5 rounded-full bg-destructive"></span>
+                              {t('vms.forceOff')}
+                            </button>
+                          {/if}
+                        {/if}
+                        {#if !isContainer(vm)}
+                          <button
+                            type="button"
+                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                            onclick={() => quickAction(vm, 'console')}
+                          >
+                            <Icon name="monitor" size={14} />
+                            {t('vms.openConsole')}
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                          onclick={() => quickAction(vm, 'serial')}
+                        >
+                          <Icon name="terminal" size={14} />
+                          {isContainer(vm) ? 'Terminal Web (xterm)' : 'Serial Console'}
+                        </button>
+                        <button
+                          type="button"
+                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                          onclick={() =>
+                            navigate(`/vms/${vm.id}?tab=hardware`, { query: vmQuery(vm) })}
+                        >
+                          <Icon name="settings" size={14} />
+                          {t('vmDetail.hardware')}
+                        </button>
+                        <button
+                          type="button"
+                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                          onclick={() =>
+                            navigate(`/vms/${vm.id}?tab=snapshots`, { query: vmQuery(vm) })}
+                        >
+                          <Icon name="camera" size={14} />
+                          {t('vmDetail.snapshots')}
+                        </button>
+                        {#if auth.canMutate()}
+                          <button
+                            type="button"
+                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                            disabled={memberOffline(vm) || quickBusy === `${vm.id}:clone`}
+                            onclick={() => quickAction(vm, 'clone')}
+                          >
+                            {#if quickBusy === `${vm.id}:clone`}<Spinner class="w-3.5 h-3.5" />{/if}
+                            <Icon name="copy" size={14} />
+                            {t('vms.clone')}
+                          </button>
+                          <button
+                            type="button"
+                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                            onclick={() => openAssignGroupForVm(vm)}
+                          >
+                            <Icon name="tag" size={14} />
+                            {t('vms.assignToGroup')}
+                          </button>
+                          {#if vm.state === 'shutoff' && !isRemoteVm(vm)}
+                            <button
+                              type="button"
+                              class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                              disabled={memberOffline(vm) || quickBusy === `${vm.id}:template`}
+                              onclick={() => quickAction(vm, 'template')}
+                            >
+                              {#if quickBusy === `${vm.id}:template`}<Spinner
+                                  class="w-3.5 h-3.5"
+                                />{/if}
+                              <Icon name="box" size={14} />
+                              {t('vms.makeTemplateShort')}
+                            </button>
+                          {/if}
+                        {/if}
+                        {#if clusterNodes.length > 1 && auth.isAdmin() && !haManaged(vm)}
+                          <button
+                            type="button"
+                            class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                            disabled={memberOffline(vm)}
+                            onclick={() => quickAction(vm, 'migrate')}
+                          >
+                            <Icon name="arrowRightLeft" size={14} />
+                            {t('vms.migrate')}
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="w-full text-left text-sm px-2 py-1.5 rounded hover:bg-muted flex items-center gap-2"
+                          onclick={() => navigate(`/vms/${vm.id}`, { query: vmQuery(vm) })}
+                        >
+                          <Icon name="external-link" size={14} />
+                          {t('vms.details')}
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+              </div>
+              <div
+                class="flex items-center justify-between gap-2 text-xs text-muted-foreground tnum"
+              >
+                <span class="flex items-center gap-1.5 min-w-0">
+                  <span class="truncate min-w-0">{vm.vcpus} vCPU · {formatRAM(vm.ram_mb)}</span>
+                  {#if vmDiskGB(vm)}
+                    <span class="inline-flex items-center gap-1 shrink-0">
+                      <HardDrive class="w-3 h-3" />
+                      {vmDiskGB(vm)} GB
+                    </span>
+                  {/if}
+                  <!-- v1.4 Fase 4: tertiary provisioning chip (PLAN-LXD 5.2) -->
+                  {#if chip}
+                    <span
+                      class="inline-flex items-center gap-1 shrink-0 text-muted-foreground/70"
+                      title={`Provisioning: ${chip.label}`}
+                    >
+                      {#if chip.icon === 'cloud-cog'}
+                        <CloudCog class="w-3 h-3" />
+                      {:else if chip.icon === 'square-terminal'}
+                        <SquareTerminal class="w-3 h-3" />
+                      {:else}
+                        <Box class="w-3 h-3" />
+                      {/if}
+                    </span>
+                  {/if}
+                  <VmNodeCell
+                    {vm}
+                    nodeLabel={nodeKey(vm)}
+                    health={healthOf(vm)}
+                    onToggleManaged={toggleManaged}
+                  />
+                  <span
+                    class="inline-flex items-center gap-1 shrink-0 text-muted-foreground/70"
+                    title="{t('vms.nodeCol')}: {nodeKey(vm)}{vm.pacemaker_node
+                      ? ` · ${t('vms.pacemakerNode', { name: vm.pacemaker_node })}`
+                      : ''}"
+                  >
+                    {#if vm.pacemaker_node}
+                      <span class="text-[10px] font-mono text-muted-foreground"
+                        >({vm.pacemaker_node})</span
+                      >
+                    {/if}
+                  </span>
+                </span>
+              </div>
+              {#if vm.state === 'running' && (cpuPts.length > 0 || ramPts.length > 0)}
+                {@const cpuNow = cpuPts.length ? cpuPts[cpuPts.length - 1].v : 0}
+                {@const ramNow = ramPts.length ? ramPts[ramPts.length - 1].v : 0}
+                {#if gaugeStyle.mode === 'radial'}
+                  <!-- Rings read faster across a grid of cards; the
+                     sparkline history stays available on the detail
+                     page, so it's dropped here to keep the card compact. -->
+                  <div
+                    class="flex items-center justify-around gap-2 pt-1.5 border-t border-border/50"
+                  >
+                    <Gauge value={cpuNow} label={t('vms.cpu')} size={46} />
+                    <Gauge value={ramNow} label={t('common.ram')} size={46} />
+                  </div>
+                {:else}
+                  <div
+                    class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 border-t border-border/50"
+                  >
+                    <div>
+                      <Gauge value={cpuNow} label={t('vms.cpu')} variant="linear" />
+                      <Chart
+                        points={cpuPts}
+                        yMax={100}
+                        width={80}
+                        height={18}
+                        strokeWidth={1}
+                        fillOpacity={0.2}
+                      />
+                    </div>
+                    <div>
+                      <Gauge value={ramNow} label={t('common.ram')} variant="linear" />
+                      <Chart
+                        points={ramPts}
+                        yMax={100}
+                        width={80}
+                        height={18}
+                        strokeWidth={1}
+                        fillOpacity={0.2}
+                        color="var(--success)"
+                      />
+                    </div>
+                  </div>
+                {/if}
+              {/if}
+            </div>
           </div>
-        </div>
-      {/each}
-    </div>
+        {/each}
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -2406,6 +3209,61 @@ apt-get update -y
   onConfirm={doDelete}
 />
 
+<!-- Migrate (cluster) -->
+<Dialog.Root bind:open={migrateOpen}>
+  <Dialog.Content class="sm:max-w-md">
+    <Dialog.Header>
+      <Dialog.Title>{t('vms.migrateTitle', { name: migrateVm?.name || '' })}</Dialog.Title>
+      <Dialog.Description>{t('vms.migrateDesc')}</Dialog.Description>
+    </Dialog.Header>
+    <div class="space-y-3">
+      <div class="space-y-1">
+        <label for="migrate-destination" class="block text-xs font-semibold text-foreground"
+          >{t('vms.migrateDest')}</label
+        >
+        <select id="migrate-destination" bind:value={migrateDest} class="input w-full min-h-11">
+          {#each migrationTargets(clusterNodes, migrateVm, localNodeName) as n (n.id || n.name)}
+            <option value={n.name}>{n.name === 'local' ? t('vms.localNode') : n.name}</option>
+          {/each}
+        </select>
+      </div>
+      <label class="flex min-h-11 items-center gap-2 text-sm cursor-pointer select-none">
+        <input
+          type="checkbox"
+          bind:checked={migrateLive}
+          disabled={migrateVm?.state === 'shutoff'}
+          class="w-4 h-4 rounded border-border"
+        />
+        <span>{t('vms.migrateLive')}</span>
+      </label>
+      <div class="space-y-1">
+        <label class="flex min-h-11 items-center gap-2 text-sm cursor-pointer select-none">
+          <input
+            type="checkbox"
+            bind:checked={migrateSharedStorage}
+            class="w-4 h-4 mt-0.5 rounded border-border"
+          />
+          <span>{t('vms.migrateSharedStorage')}</span>
+        </label>
+        <p class="pl-6 text-xs text-muted-foreground">{t('vms.migrateSharedStorageDesc')}</p>
+      </div>
+    </div>
+    <Dialog.Footer class="gap-2">
+      <Button variant="outline" onclick={() => (migrateOpen = false)} disabled={migrateBusy}>
+        {t('common.cancel')}
+      </Button>
+      <Button
+        variant="default"
+        onclick={doMigrate}
+        disabled={migrateBusy || !migrateDest || (!migrateLive && !migrateSharedStorage)}
+      >
+        {#if migrateBusy}<Spinner size="xs" class="mr-1" />{/if}
+        {t('vms.migrate')}
+      </Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>
+
 <!-- Bulk action confirmation -->
 <ConfirmDialog
   bind:open={confirmBulkOpen}
@@ -2417,6 +3275,9 @@ apt-get update -y
     : {
         start: t('vms.bulkStartDesc'),
         shutdown: t('vms.bulkShutdownDesc'),
+        reboot: t('vms.bulkRebootDesc'),
+        suspend: t('vms.bulkSuspendDesc'),
+        resume: t('vms.bulkResumeDesc'),
         forceoff: t('vms.bulkForceoffDesc'),
       }[confirmBulkAction] || ''}
   confirmLabel={confirmBulkAction === 'delete' ? t('vms.deleteAll') : t('vms.apply')}
@@ -2425,502 +3286,75 @@ apt-get update -y
   onConfirm={doBulk}
 />
 
-<!-- Revert-to-snapshot confirmation (card quick action) -->
-<ConfirmDialog
-  bind:open={revertConfirmOpen}
-  title={t('vms.snapRevertConfirmTitle')}
-  description={t('vms.snapRevertConfirmDesc', { name: revertConfirmSnapshot?.name || '' })}
-  confirmLabel={t('vmDetail.revert')}
-  variant="destructive"
-  loading={revertLoading}
-  onConfirm={doRevertSnapshot}
+<!-- Group assignment dialog -->
+<VmAssignGroupModal
+  bind:open={showAssignGroup}
+  selectedCount={selectedKeys.size}
+  {groups}
+  onAssign={async (names) => {
+    assignGroupNames = new Set(names);
+    await doAssignGroup();
+  }}
+  onManageGroups={openManageGroups}
 />
 
-<!-- Clone-from-snapshot: name the new VM spun up from a snapshot -->
-<Dialog.Root open={snapCloneOpen} onOpenChange={(v) => (snapCloneOpen = v)}>
-  <Dialog.Content class="max-w-md">
-    <Dialog.Header>
-      <Dialog.Title>{t('vms.cloneFromSnapshot')}</Dialog.Title>
-      <Dialog.Description>
-        {t('vms.cloneFromSnapshotDesc', {
-          snap: snapCloneSnapshot?.name || '',
-          vm: snapCloneVm?.alias || snapCloneVm?.name || '',
-        })}
-      </Dialog.Description>
-    </Dialog.Header>
-    <div class="py-2 space-y-3">
-      <div>
-        <Label for="snapclone-name">{t('vms.newVmName')} *</Label>
-        <Input
-          id="snapclone-name"
-          bind:value={snapCloneName}
-          placeholder="my-vm-clone-20260101"
-          maxlength="64"
-          class="w-full mt-1"
-        />
-      </div>
-      <label class="flex items-center gap-2 text-sm cursor-pointer select-none">
-        <input type="checkbox" bind:checked={snapCloneStart} class="w-4 h-4 rounded border-border" />
-        {t('vms.cloneFromSnapshotStart')}
-      </label>
-      <div class="rounded-lg border border-border p-3 space-y-1.5">
-        <label class="flex items-center gap-2 text-sm cursor-pointer select-none">
-          <input
-            type="checkbox"
-            bind:checked={snapCloneKeepMAC}
-            class="w-4 h-4 rounded border-border"
-          />
-          {t('vms.cloneFromSnapshotKeepMAC')}
-        </label>
-        <p class="text-xs text-muted-foreground">{t('vms.cloneFromSnapshotKeepMACHint')}</p>
-      </div>
-    </div>
-    <Dialog.Footer>
-      <Button variant="outline" onclick={() => (snapCloneOpen = false)}>
-        {t('common.cancel')}
-      </Button>
-      <Button onclick={doCloneFromSnapshot} disabled={snapCloneLoading || !snapCloneName.trim()}>
-        {#if snapCloneLoading}<Spinner class="w-4 h-4 mr-1" />{/if}
-        {t('vms.clone')}
-      </Button>
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
-
-<!-- Group assignment dialog -->
-<Dialog.Root open={showAssignGroup} onOpenChange={(v) => (showAssignGroup = v)}>
-  <Dialog.Content>
-    <Dialog.Header>
-      <Dialog.Title>{t('vms.assignGroupTitle', { n: selectedKeys.size })}</Dialog.Title>
-      <Dialog.Description>{t('vms.addToGroupTitle')}</Dialog.Description>
-    </Dialog.Header>
-    <div class="py-2 space-y-2">
-      <span class="text-sm font-medium block">{t('vms.groupNameLabel')}</span>
-      {#if groups.length === 0}
-        <p class="text-sm text-muted-foreground">{t('vms.noGroupsCreateFirst')}</p>
-        <Button
-          size="sm"
-          variant="outline"
-          onclick={() => {
-            showAssignGroup = false;
-            openManageGroups();
-          }}
-        >
-          {t('vms.manageGroups')}
-        </Button>
-      {:else}
-        <!-- Can only pick existing groups (not free text). A VM can
-             belong to more than one group, so each chip toggles
-             independently — this adds every checked group, it doesn't
-             replace whatever groups a VM already has. -->
-        <div class="flex flex-wrap gap-1.5">
-          {#each groups as g (g.name)}
-            {@const active = assignGroupNames.has(g.name)}
-            <button
-              onclick={() => {
-                const next = new Set(assignGroupNames);
-                if (active) next.delete(g.name);
-                else next.add(g.name);
-                assignGroupNames = next;
-              }}
-              type="button"
-              class="text-xs px-2.5 py-1 rounded-full border transition-colors {active
-                ? 'border-transparent text-white'
-                : ''}"
-              style={active
-                ? `background-color: ${g.color}`
-                : `border-color: ${g.color}40; color: ${g.color}`}
-            >
-              {g.name}
-            </button>
-          {/each}
-        </div>
-      {/if}
-    </div>
-    <Dialog.Footer>
-      <Button variant="outline" onclick={() => (showAssignGroup = false)}
-        >{t('common.cancel')}</Button
-      >
-      <Button disabled={assignGroupNames.size === 0} onclick={doAssignGroup}
-        >{t('vms.assignBtn')}</Button
-      >
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
-
 <!-- Import dialog -->
-<Dialog.Root bind:open={showImport}>
-  <Dialog.Content class="sm:max-w-md">
-    <Dialog.Header>
-      <Dialog.Title>{t('vms.importTitle')}</Dialog.Title>
-      <Dialog.Description>{t('vms.importDesc')}</Dialog.Description>
-    </Dialog.Header>
-    <div class="space-y-3">
-      <div>
-        <label for="import-file" class="block text-sm font-medium mb-1.5"
-          >{t('vms.backupOrOva')}</label
-        >
-        <Input
-          id="import-file"
-          type="file"
-          accept=".tar.gz,.tgz,.tar.zst,.zst,.ova"
-          onchange={(e) => (importFile = e.target.files?.[0] || null)}
-        />
-        {#if importFile}
-          <p class="text-xs text-muted-foreground mt-1.5">
-            {importFile.name} ({(importFile.size / 1024 / 1024).toFixed(1)} MB)
-          </p>
-        {/if}
-      </div>
-      <div>
-        <label for="import-name" class="block text-sm font-medium mb-1.5"
-          >{t('vms.newVmName')}</label
-        >
-        <Input id="import-name" bind:value={importName} placeholder={t('vms.leaveEmpty')} />
-      </div>
-      <div>
-        <label for="import-pool" class="block text-sm font-medium mb-1.5"
-          >{t('vms.storagePoolLabel')}</label
-        >
-        <select
-          id="import-pool"
-          bind:value={importPool}
-          class="input"
-          disabled={importPools.length === 0}
-        >
-          {#if importPools.length === 0}<option value="webkvm-disks">webkvm-disks</option>{/if}
-          {#each importPools as p (p.name)}<option value={p.name}>{p.name}</option>{/each}
-        </select>
-      </div>
-      {#if importError}
-        <p class="text-sm text-destructive">{importError}</p>
-      {/if}
-      {#if importing}
-        <div class="bg-muted/30 rounded-md p-3 border border-border">
-          <ProgressBar
-            value={importProgress}
-            label={importPhase || t('vms.uploading')}
-            showValue
-            size="sm"
-          />
-        </div>
-      {/if}
-    </div>
-    <Dialog.Footer class="gap-2">
-      <Button variant="outline" onclick={() => (showImport = false)} disabled={importing}
-        >{t('common.cancel')}</Button
-      >
-      <Button onclick={doImport} disabled={importing || !importFile}>
-        {#if importing}<Spinner size="sm" color="text-white" />{:else}{t('vms.importVm')}{/if}
-      </Button>
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
+<VmImportModal
+  bind:open={showImport}
+  pools={importPools}
+  {importing}
+  progress={importProgress}
+  phase={importPhase}
+  error={importError}
+  onImport={async (payload) => {
+    importFile = payload.file;
+    importName = payload.name;
+    importPool = payload.pool;
+    await doImport();
+  }}
+/>
 
 <!-- Import LXC dialog -->
-<Dialog.Root bind:open={showImportLxc}>
-  <Dialog.Content class="sm:max-w-md">
-    <Dialog.Header>
-      <Dialog.Title>{t('vms.importLxcTitle')}</Dialog.Title>
-      <Dialog.Description>{t('vms.importLxcDesc')}</Dialog.Description>
-    </Dialog.Header>
-    <div class="space-y-3">
-      <div>
-        <label for="import-lxc-file" class="block text-sm font-medium mb-1.5"
-          >{t('vms.backupOrCtar')}</label
-        >
-        <Input
-          id="import-lxc-file"
-          type="file"
-          accept=".tar.gz,.tgz,.tar.zst,.zst"
-          onchange={(e) => (importLxcFile = e.target.files?.[0] || null)}
-        />
-        {#if importLxcFile}
-          <p class="text-xs text-muted-foreground mt-1.5">
-            {importLxcFile.name} ({(importLxcFile.size / 1024 / 1024).toFixed(1)} MB)
-          </p>
-        {/if}
-      </div>
-      <div>
-        <label for="import-lxc-name" class="block text-sm font-medium mb-1.5"
-          >{t('vms.containerName')} <span class="text-destructive">*</span></label
-        >
-        <Input
-          id="import-lxc-name"
-          bind:value={importLxcName}
-          placeholder={t('vms.containerNamePlaceholder')}
-          required
-        />
-      </div>
-      <div>
-        <label for="import-lxc-pool" class="block text-sm font-medium mb-1.5"
-          >{t('vms.storagePoolLabel')} <span class="text-destructive">*</span></label
-        >
-        <select
-          id="import-lxc-pool"
-          bind:value={importLxcPool}
-          class="input"
-          disabled={importLxcPools.length === 0}
-          required
-        >
-          {#if importLxcPools.length === 0}
-            <option value="webkvm-incus">webkvm-incus</option>
-          {:else}
-            {#each importLxcPools as p (p.name)}<option value={p.name}
-                >{p.name} ({purposeLabel(p)})</option
-              >{/each}
-          {/if}
-        </select>
-      </div>
-      <div>
-        <label for="import-lxc-network" class="block text-sm font-medium mb-1.5"
-          >{t('vms.networkLabel')} <span class="text-destructive">*</span></label
-        >
-        <select
-          id="import-lxc-network"
-          bind:value={importLxcNetwork}
-          class="input"
-          disabled={networks.length === 0}
-          required
-        >
-          {#if networks.length === 0}
-            <option value="">No networks available</option>
-          {:else}
-            {#each networks as n (n.name)}<option value={n.name}
-                >{n.name} ({n.bridge || n.type})</option
-              >{/each}
-          {/if}
-        </select>
-      </div>
-      {#if importErrorLxc}
-        <p class="text-sm text-destructive">{importErrorLxc}</p>
-      {/if}
-      {#if importingLxc}
-        <div class="bg-muted/30 rounded-md p-3 border border-border">
-          <ProgressBar
-            value={importProgressLxc}
-            label={importPhaseLxc || t('vms.uploading')}
-            showValue
-            size="sm"
-          />
-        </div>
-      {/if}
-    </div>
-    <Dialog.Footer class="gap-2">
-      <Button variant="outline" onclick={() => (showImportLxc = false)} disabled={importingLxc}
-        >{t('common.cancel')}</Button
-      >
-      <Button
-        onclick={doImportLxc}
-        disabled={importingLxc ||
-          !importLxcFile ||
-          !importLxcName.trim() ||
-          !importLxcPool ||
-          !importLxcNetwork}
-      >
-        {#if importingLxc}<Spinner size="sm" color="text-white" />{:else}{t('vms.importLxc')}{/if}
-      </Button>
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
+<VmImportLxcModal
+  bind:open={showImportLxc}
+  pools={importLxcPools}
+  {networks}
+  importing={importingLxc}
+  progress={importProgressLxc}
+  phase={importPhaseLxc}
+  error={importErrorLxc}
+  onImport={async (payload) => {
+    importLxcFile = payload.file;
+    importLxcName = payload.name;
+    importLxcPool = payload.pool;
+    importLxcNetwork = payload.network;
+    await doImportLxc();
+  }}
+/>
 
 <!-- Instantiate template dialog -->
-<Dialog.Root bind:open={showInstantiate}>
-  <Dialog.Content class="sm:max-w-md">
-    <Dialog.Header>
-      <Dialog.Title>{t('vms.instantiateTitle')}</Dialog.Title>
-      <Dialog.Description>{t('vms.instantiateDesc')}</Dialog.Description>
-    </Dialog.Header>
-    <div class="space-y-3">
-      {#if instTemplates.length === 0}
-        <div class="text-center py-6">
-          <p class="text-sm text-muted-foreground mb-3">{t('vms.noTemplates')}</p>
-          <ol
-            class="text-sm text-muted-foreground text-left space-y-1.5 list-decimal list-inside mx-auto w-fit"
-          >
-            <li>{t('vms.templateStep1')}</li>
-            <li>{t('vms.templateStep2')}</li>
-            <li>{t('vms.templateStep3')}</li>
-          </ol>
-        </div>
-      {:else}
-        <div class="space-y-1.5">
-          <Label for="inst-template">{t('vms.templateLabel')}</Label>
-          <select id="inst-template" bind:value={instTemplateId} class="input w-full">
-            {#each instTemplates as tmpl (tmpl.id)}
-              <option value={tmpl.id}
-                >{tmpl.alias || tmpl.name} ({tmpl.vcpus} vCPU · {tmpl.ram_mb} MB)</option
-              >
-            {/each}
-          </select>
-        </div>
-        <div class="space-y-1.5">
-          <Label for="inst-name">{t('vms.newVmName')}</Label>
-          <Input id="inst-name" bind:value={instName} placeholder="my-vm" />
-        </div>
-        <div class="space-y-1.5">
-          <Label for="inst-net">{t('vmDetail.networkLabel')}</Label>
-          <select id="inst-net" bind:value={instNet} class="input w-full">
-            {#each instNetOptions as n (n.name)}
-              <option value={n.name}>{netDisplay(n)}</option>
-            {/each}
-          </select>
-        </div>
-
-        {#if instPoolOptions.length > 1}
-          <!-- Only worth a control when there is an actual choice: with
-               a single eligible pool the selector is a decision the
-               operator cannot get wrong or right. -->
-          <div class="space-y-1.5">
-            <Label for="inst-pool">{t('vms.poolLabel')}</Label>
-            <select id="inst-pool" bind:value={instPool} class="input w-full">
-              <option value="">{t('vms.poolDefault')}</option>
-              {#each instPoolOptions as p (p.name)}
-                <option value={p.name}>{p.name}</option>
-              {/each}
-            </select>
-            {#if instLinked && instPool}
-              <!-- A linked clone keeps its backing file in the
-                   template's pool. Landing the overlay in a different
-                   pool makes the new VM depend on two pools at once:
-                   losing or unmounting the template's pool kills it. -->
-              <p class="text-[11px] text-warning flex items-start gap-1">
-                <Icon name="alertTriangle" size={12} class="mt-0.5 shrink-0" />
-                <span>{t('vms.linkedCrossPoolWarn')}</span>
-              </p>
-            {/if}
-          </div>
-        {/if}
-
-        <!-- Clone strategy. Full is the safe default; linked trades
-             independence for speed and space. -->
-        <div class="space-y-1.5">
-          <Label>{t('vms.cloneModeLabel')}</Label>
-          <div class="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onclick={() => (instLinked = false)}
-              class="flex flex-col items-start gap-0.5 p-2.5 rounded-lg border text-left transition-colors {!instLinked
-                ? 'border-accent bg-accent/10'
-                : 'border-border hover:bg-muted/30'}"
-            >
-              <span class="flex items-center gap-1.5 font-semibold text-xs">
-                <Icon
-                  name="copy"
-                  size={13}
-                  class={!instLinked ? 'text-accent' : 'text-muted-foreground'}
-                />
-                {t('vms.cloneFull')}
-              </span>
-              <span class="text-[10px] text-muted-foreground">{t('vms.cloneFullDesc')}</span>
-            </button>
-            <button
-              type="button"
-              onclick={() => (instLinked = true)}
-              class="flex flex-col items-start gap-0.5 p-2.5 rounded-lg border text-left transition-colors {instLinked
-                ? 'border-accent bg-accent/10'
-                : 'border-border hover:bg-muted/30'}"
-            >
-              <span class="flex items-center gap-1.5 font-semibold text-xs">
-                <Icon
-                  name="zap"
-                  size={13}
-                  class={instLinked ? 'text-accent' : 'text-muted-foreground'}
-                />
-                {t('vms.cloneLinked')}
-              </span>
-              <span class="text-[10px] text-muted-foreground">{t('vms.cloneLinkedDesc')}</span>
-            </button>
-          </div>
-          {#if instLinked}
-            <p
-              class="text-[11px] text-warning flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning-subtle p-2"
-            >
-              <Icon name="shield" size={12} class="mt-0.5 shrink-0" />
-              <span>{t('vms.cloneLinkedWarning')}</span>
-            </p>
-          {/if}
-        </div>
-
-        <label class="flex items-center gap-2 text-sm cursor-pointer select-none">
-          <input type="checkbox" bind:checked={instCI} class="w-4 h-4 rounded border-border" />
-          {t('vmCreate.cloudInitEnable')}
-        </label>
-        {#if instCI}
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label for="inst-ci-user" class="text-xs text-muted-foreground"
-                >{t('vmCreate.cloudInitUser')}</label
-              >
-              <Input
-                id="inst-ci-user"
-                bind:value={instCIUser}
-                placeholder="webkvm"
-                class="w-full"
-              />
-            </div>
-            <div>
-              <label for="inst-ci-password" class="text-xs text-muted-foreground"
-                >{t('common.password')} *</label
-              >
-              <div class="relative">
-                <Input
-                  id="inst-ci-password"
-                  bind:value={instCIPassword}
-                  type={showInstPass ? 'text' : 'password'}
-                  placeholder={t('vmCreate.cloudInitPasswordPlaceholder')}
-                  minlength="6"
-                  maxlength="12"
-                  class="w-full pr-10"
-                />
-                <button
-                  type="button"
-                  onclick={() => (showInstPass = !showInstPass)}
-                  class="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground p-1 rounded"
-                  aria-label={showInstPass ? t('login.hidePassword') : t('login.showPassword')}
-                  aria-pressed={showInstPass}
-                >
-                  {#if showInstPass}<EyeOff class="w-4 h-4" />{:else}<Eye class="w-4 h-4" />{/if}
-                </button>
-              </div>
-            </div>
-            <div>
-              <label for="inst-ci-hostname" class="text-xs text-muted-foreground"
-                >{t('vmCreate.cloudInitHostname')}</label
-              >
-              <Input
-                id="inst-ci-hostname"
-                bind:value={instCIHostname}
-                placeholder="my-vm"
-                class="w-full"
-              />
-            </div>
-            <div class="col-span-2">
-              <label for="inst-ci-sshkey" class="text-xs text-muted-foreground"
-                >{t('vmCreate.cloudInitSSHKey')}</label
-              >
-              <textarea
-                id="inst-ci-sshkey"
-                bind:value={instCIKey}
-                class="input w-full font-mono text-xs"
-                rows="3"
-                placeholder="ssh-ed25519 AAAA..."
-              ></textarea>
-            </div>
-          </div>
-        {/if}
-      {/if}
-    </div>
-    <Dialog.Footer class="gap-2">
-      <Button variant="outline" onclick={() => (showInstantiate = false)}
-        >{t('common.cancel')}</Button
-      >
-      <Button onclick={doInstantiate} disabled={instSaving || !instTemplateId || !instName.trim()}>
-        {#if instSaving}<Spinner size="sm" color="text-white" />{:else}{t('vms.instantiate')}{/if}
-      </Button>
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
+<VmInstantiateModal
+  bind:open={showInstantiate}
+  templates={instTemplates}
+  netOptions={instNetOptions}
+  poolOptions={instPoolOptions}
+  hasRemoteNodes={remoteNodes.some((node) => node.type !== 'local')}
+  saving={instSaving}
+  onInstantiate={async (payload) => {
+    instTemplateId = payload.templateId;
+    instName = payload.name;
+    instNet = payload.net;
+    instPool = payload.pool;
+    instLinked = payload.linked;
+    instCI = payload.ci;
+    instCIUser = payload.ciUser;
+    instCIPassword = payload.ciPassword;
+    instCISudoNoPassword = payload.ciSudoNoPassword;
+    instCIKey = payload.ciKey;
+    instCIHostname = payload.ciHostname;
+    await doInstantiate();
+  }}
+/>
 
 <!-- Community appliances dialog -->
 <Dialog.Root bind:open={showAppliances}>
@@ -2929,6 +3363,7 @@ apt-get update -y
       <Dialog.Title>{t('vms.appliancesTitle')}</Dialog.Title>
       <Dialog.Description>{t('vms.appliancesDesc')}</Dialog.Description>
     </Dialog.Header>
+    <Alert variant="info">{t('appstore.deployTargetNotice')}</Alert>
 
     {#if auth.isAdmin() && !appDeploying}
       <div class="mb-3 flex justify-end">
@@ -3037,6 +3472,7 @@ apt-get update -y
                                 <Input
                                   id={'apppass-' + app.id}
                                   type={showAppPass[app.id] ? 'text' : 'password'}
+                                  minlength="6"
                                   class="w-full pr-10"
                                   placeholder={t('vmCreate.cloudInitPasswordPlaceholder')}
                                   bind:value={appCIPasswords[app.id]}
@@ -3059,6 +3495,16 @@ apt-get update -y
                               </div>
                             </div>
                           </div>
+                          <label class="flex items-center gap-2 text-xs mt-2">
+                            <input
+                              type="checkbox"
+                              checked={appCISudoNoPassword[app.id] ?? false}
+                              onchange={(e) =>
+                                (appCISudoNoPassword[app.id] = e.currentTarget.checked)}
+                              class="w-4 h-4 rounded border-border"
+                            />
+                            {t('vmCreate.cloudInitSudoNoPassword')}
+                          </label>
                           <p class="text-[10px] text-muted-foreground mt-1">
                             Used to log in on the serial console. QEMU guest agent is installed
                             automatically for password resets from WebKVM.
@@ -3107,7 +3553,7 @@ apt-get update -y
                             type="button"
                             onclick={() => openViewScript(app)}
                             class="p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted rounded-md transition-colors"
-                            title="Ver / editar script de instalación"
+                            title={t('vms.viewProvisionScript')}
                           >
                             <FileCode2 class="w-3.5 h-3.5" />
                           </button>
@@ -3118,8 +3564,8 @@ apt-get update -y
                               type="button"
                               onclick={() => openAppEdit(app)}
                               class="p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted rounded-md transition-colors"
-                              aria-label="Edit appliance"
-                              title="Edit appliance"
+                              aria-label={t('appstore.editAppliance', { id: app.name })}
+                              title={t('appstore.editAppliance', { id: app.name })}
                             >
                               <Pencil class="w-3.5 h-3.5" />
                             </button>
@@ -3127,8 +3573,8 @@ apt-get update -y
                               type="button"
                               onclick={() => askDeleteApp(app)}
                               class="p-1.5 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-md transition-colors"
-                              aria-label="Delete appliance"
-                              title="Delete appliance"
+                              aria-label={t('appstore.deleteAppliance')}
+                              title={t('appstore.deleteAppliance')}
                             >
                               <Trash2 class="w-3.5 h-3.5" />
                             </button>
@@ -3253,9 +3699,9 @@ apt-get update -y
             oninput={scriptInputHandler}
             rows="12"
             spellcheck="false"
-            placeholder="#!/bin/bash
+            placeholder={`#!/bin/bash
 set -e
-# tus comandos de instalación..."
+${t('vms.installCommandsPlaceholder')}`}
             class="input w-full font-mono text-[11px] leading-snug"
           ></textarea>
         {/if}
@@ -3476,16 +3922,17 @@ set -e
   <Dialog.Content class="sm:max-w-3xl">
     <Dialog.Header>
       <Dialog.Title>
-        Script de instalación{viewScriptApp ? ` — ${viewScriptApp.name || viewScriptApp.id}` : ''}
+        {t('vms.scriptTitle')}{viewScriptApp ? ` — ${viewScriptApp.name || viewScriptApp.id}` : ''}
       </Dialog.Title>
       <Dialog.Description>
-        Bash ejecutado como root en el primer arranque de la VM.
+        {t('vms.scriptDesc')}
       </Dialog.Description>
     </Dialog.Header>
     <pre
       class="max-h-[55vh] overflow-auto rounded-lg border border-border bg-muted/50 p-4 text-[11px] font-mono leading-snug whitespace-pre-wrap">{viewScriptText}</pre>
     <Dialog.Footer class="gap-2">
-      <Button variant="outline" onclick={() => (showScriptView = false)}>Cerrar</Button>
+      <Button variant="outline" onclick={() => (showScriptView = false)}>{t('common.close')}</Button
+      >
       {#if auth.isAdmin() && viewScriptApp}
         <Button
           onclick={() => {
@@ -3493,7 +3940,8 @@ set -e
             openAppEdit(viewScriptApp);
           }}
         >
-          <Pencil class="w-3.5 h-3.5 mr-1.5" /> Editar
+          <Pencil class="w-3.5 h-3.5 mr-1.5" />
+          {t('common.edit')}
         </Button>
       {/if}
     </Dialog.Footer>

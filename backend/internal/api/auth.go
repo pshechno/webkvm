@@ -6,6 +6,7 @@ import (
 
 	"webkvm/internal/audit"
 	"webkvm/internal/auth"
+	"webkvm/internal/logging"
 	"webkvm/internal/models"
 )
 
@@ -20,9 +21,13 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "username and password required")
 		return
 	}
+	if oidcLocalLoginDisabled(req.Username) {
+		jsonErrCode(w, http.StatusForbidden, "local_login_disabled", "local password login is disabled; use SSO")
+		return
+	}
 
 	// Check perimeter jail before attempting authentication
-	_, _, ip := audit.FromRequest(r)
+	ip, _ := logging.ClientIPInfo(r)
 	if h.jail != nil && h.jail.IsBanned(ip) {
 		jsonErr(w, http.StatusForbidden, "IP address temporarily banned due to excessive failed attempts")
 		return
@@ -37,15 +42,15 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	u, ok := h.userStore.Validate(req.Username, req.Password)
 	if !ok {
 		h.loginLimiter.RecordFailure(r, req.Username)
-		_, _, ip := audit.FromRequest(r)
+		clientIP, fromHeader := logging.ClientIPInfo(r)
 		if h.jail != nil {
-			h.jail.RecordFailure(ip, "failed login for "+req.Username)
+			h.jail.RecordFailureClient(clientIP, fromHeader, "failed login for "+req.Username)
 		}
 		h.audit.Log(audit.Entry{
 			// User carries the asserted identity so the user filter
 			// finds this account's failed logins (it may not exist).
 			User:   req.Username,
-			Action: "auth.login_failed", Resource: req.Username, IP: ip,
+			Action: "auth.login_failed", Resource: req.Username, IP: clientIP,
 			Error: "invalid credentials",
 		})
 		jsonErr(w, http.StatusUnauthorized, "invalid credentials")
@@ -149,7 +154,7 @@ func (h *Handler) Login2FA(w http.ResponseWriter, r *http.Request) {
 				User: username, Action: "auth.2fa_failed", Resource: username, IP: ip,
 				Error: "invalid 2fa verification code",
 			})
-			jsonErr(w, http.StatusUnauthorized, "código de verificación 2FA inválido")
+			jsonErrCode(w, http.StatusUnauthorized, "invalid_2fa_code", "invalid 2FA verification code")
 			return
 		}
 	}
@@ -231,8 +236,7 @@ func (h *Handler) Enable2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Security fix (upstream v0.1.9): if 2FA is already enabled, the caller
-	// must provide the current password to reconfigure/overwrite it.
+	// Security fix: If 2FA is already enabled, caller must provide current password to reconfigure/overwrite it.
 	u, uerr := h.userStore.Get(username)
 	if uerr != nil {
 		jsonErr(w, http.StatusUnauthorized, "user not found")
@@ -244,12 +248,12 @@ func (h *Handler) Enable2FA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, ok := h.userStore.Validate(username, req.Password); !ok {
-			jsonErr(w, http.StatusUnauthorized, "invalid credentials")
+			jsonErrCode(w, http.StatusUnauthorized, "invalid_password", "incorrect password")
 			return
 		}
 	}
 	if !auth.ValidateTOTP(req.Secret, req.Code) {
-		jsonErr(w, http.StatusBadRequest, "código de verificación incorrecto, asegúrate de que la hora de tu dispositivo esté sincronizada")
+		jsonErrCode(w, http.StatusBadRequest, "invalid_totp_code", "invalid verification code; make sure your device clock is synchronized")
 		return
 	}
 
@@ -279,7 +283,7 @@ func (h *Handler) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := h.userStore.Validate(username, req.Password); !ok {
-		jsonErr(w, http.StatusUnauthorized, "contraseña incorrecta")
+		jsonErrCode(w, http.StatusUnauthorized, "invalid_password", "incorrect password")
 		return
 	}
 

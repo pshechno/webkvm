@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -45,6 +46,16 @@ func NewCombined(primary, secondary Backend) *Combined {
 // used by status/platform reporting to query the engine version
 // without adding a ServerInfo() method to the Backend interface itself.
 func (c *Combined) Secondary() Backend { return c.secondary }
+
+// Cluster returns the secondary's cluster capabilities when it has them
+// (Incus). The bool is false for KVM-only setups or non-cluster secondaries.
+func (c *Combined) Cluster() (ClusterBackend, bool) {
+	if c == nil || c.secondary == nil {
+		return nil, false
+	}
+	cb, ok := c.secondary.(ClusterBackend)
+	return cb, ok
+}
 
 // remember caches which backend owns an instance.
 func (c *Combined) remember(id string, b Backend) {
@@ -106,6 +117,9 @@ func (c *Combined) GetDomain(id string) (models.VM, error) {
 		return vm, nil
 	}
 	if c.secondary == nil {
+		if isNotFound(err) {
+			return models.VM{}, errors.Join(ErrNotFound, err)
+		}
 		return vm, err
 	}
 	extra, lerr := c.secondary.GetDomain(id)
@@ -113,10 +127,32 @@ func (c *Combined) GetDomain(id string) (models.VM, error) {
 		c.remember(id, c.secondary)
 		return extra, nil
 	}
+	if isNotFound(err) || isNotFound(lerr) {
+		return models.VM{}, errors.Join(ErrNotFound, err, lerr)
+	}
 	return vm, err
 }
 
+// isNotFound reports whether a backend error means "no such instance".
+// Both libvirt ("Domain not found") and Incus ("Instance not found") use
+// this wording; a real outage keeps its original 500 instead of becoming a
+// misleading 404.
+func isNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "no such") ||
+		strings.Contains(msg, "does not exist")
+}
+
 // --- Instance-scoped operations: routed to the owning backend ---
+
+// HasContainerBackend reports whether the Incus secondary is wired. The
+// Settings flag alone is not proof: if the daemon socket is unreachable,
+// main.go keeps the KVM-only backend and libvirt would ignore Type.
+func (c *Combined) HasContainerBackend() bool { return c.secondary != nil }
 
 // CreateDomain routes to the secondary backend when the request names
 // an LXD image (or an explicit container type) — a container has no
@@ -177,6 +213,9 @@ func (c *Combined) AttachDisk(id string, req models.AttachDiskRequest) error {
 	return c.route(id).AttachDisk(id, req)
 }
 func (c *Combined) DetachDisk(id, target string) error { return c.route(id).DetachDisk(id, target) }
+func (c *Combined) DetachDiskConfigOnly(id, target string) error {
+	return c.route(id).DetachDiskConfigOnly(id, target)
+}
 func (c *Combined) ChangeDiskBus(id, target, newBus string) error {
 	return c.route(id).ChangeDiskBus(id, target, newBus)
 }
@@ -195,6 +234,9 @@ func (c *Combined) AttachNetworkIface(id string, req models.AttachNetRequest) er
 func (c *Combined) DetachNetworkIface(id, mac string) error {
 	return c.route(id).DetachNetworkIface(id, mac)
 }
+func (c *Combined) DetachNetworkIfaceConfigOnly(id, mac string) error {
+	return c.route(id).DetachNetworkIfaceConfigOnly(id, mac)
+}
 func (c *Combined) UpdateNetworkIface(id, oldMAC string, req models.UpdateNetIfaceRequest) error {
 	return c.route(id).UpdateNetworkIface(id, oldMAC, req)
 }
@@ -210,11 +252,17 @@ func (c *Combined) AttachPCIDevice(id string, addresses []string) error {
 func (c *Combined) DetachPCIDevice(id, address string) error {
 	return c.route(id).DetachPCIDevice(id, address)
 }
-func (c *Combined) AttachSharedFolder(id, hostPath, tag string, readOnly bool) error {
-	return c.route(id).AttachSharedFolder(id, hostPath, tag, readOnly)
+func (c *Combined) AttachSharedFolder(id, hostPath, tag string, readOnly, shift bool) error {
+	return c.route(id).AttachSharedFolder(id, hostPath, tag, readOnly, shift)
 }
 func (c *Combined) DetachSharedFolder(id, tag string) error {
 	return c.route(id).DetachSharedFolder(id, tag)
+}
+func (c *Combined) AttachProxyDevice(id string, req models.AttachProxyRequest) error {
+	return c.route(id).AttachProxyDevice(id, req)
+}
+func (c *Combined) DetachProxyDevice(id, name string) error {
+	return c.route(id).DetachProxyDevice(id, name)
 }
 
 // ListHostPCIDevices is intentionally NOT overridden here: it's a
@@ -348,6 +396,41 @@ func (c *Combined) SetIncusImagesVolume(pool, volume string) error {
 		return c.secondary.SetIncusImagesVolume(pool, volume)
 	}
 	return ErrNotImplemented
+}
+
+func (c *Combined) ListNetworks() ([]models.Network, error) {
+	primaryNets, err := c.Backend.ListNetworks()
+	if err != nil {
+		return nil, err
+	}
+	if c.secondary != nil {
+		if secNets, sErr := c.secondary.ListNetworks(); sErr == nil {
+			primaryNets = append(primaryNets, secNets...)
+		}
+	}
+	seen := make(map[string]bool, len(primaryNets))
+	deduped := make([]models.Network, 0, len(primaryNets))
+	for _, n := range primaryNets {
+		if seen[n.Name] {
+			continue
+		}
+		seen[n.Name] = true
+		deduped = append(deduped, n)
+	}
+	return deduped, nil
+}
+
+func (c *Combined) NetworkLeases(name string) ([]models.DHCPLease, error) {
+	leases, err := c.Backend.NetworkLeases(name)
+	if err == nil && len(leases) > 0 {
+		return leases, nil
+	}
+	if c.secondary != nil {
+		if secLeases, sErr := c.secondary.NetworkLeases(name); sErr == nil && len(secLeases) > 0 {
+			return secLeases, nil
+		}
+	}
+	return leases, err
 }
 
 func (c *Combined) ListStoragePools() ([]models.StoragePool, error) {

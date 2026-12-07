@@ -5,50 +5,20 @@
   import ProgressBar from '$lib/components/ProgressBar.svelte';
   import PasswordModal from '$lib/components/PasswordModal.svelte';
   import CredentialsModal from '$lib/components/CredentialsModal.svelte';
-  import TerminalPanel from '$lib/components/TerminalPanel.svelte';
-  import CronPicker from '$lib/components/CronPicker.svelte';
-  import Gauge from '$lib/components/Gauge.svelte';
-  import CpuFlagPicker from '$lib/components/CpuFlagPicker.svelte';
-  import CpuPrioritySelector from '$lib/components/CpuPrioritySelector.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
-  import EmptyState from '$lib/components/EmptyState.svelte';
-  import BlockCard from '$lib/components/BlockCard.svelte';
-  import SettingRow from '$lib/components/SettingRow.svelte';
-  import PciPreflightPanel from '$lib/components/PciPreflightPanel.svelte';
-  import PciGroupCard from '$lib/components/PciGroupCard.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import Checkbox from '$lib/components/Checkbox.svelte';
   import Tabs from '$lib/components/Tabs.svelte';
   import { upsertTask, updateTask, finishTask } from '$lib/stores/tasks.svelte.js';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import { fade } from 'svelte/transition';
   import { api, auth } from '$lib/stores/auth.svelte.js';
-  import {
-    capabilities,
-    loadCapabilities,
-    supports,
-    unavailableReason,
-  } from '$lib/stores/capabilities.svelte.js';
+  import { capabilities, loadCapabilities, supports } from '$lib/stores/capabilities.svelte.js';
   import { t } from '../lib/i18n.svelte.js';
-  import { bytesToStr, diskLabel, networkModels } from '$lib/components/vm-detail/utils.js';
-  import VmSnapshotsCard from '$lib/components/vm-detail/VmSnapshotsCard.svelte';
-  import VmDisksCard from '$lib/components/vm-detail/VmDisksCard.svelte';
-  import VmNetCard from '$lib/components/vm-detail/VmNetCard.svelte';
-  import VmUsbCard from '$lib/components/vm-detail/VmUsbCard.svelte';
-  import VmPciCard from '$lib/components/vm-detail/VmPciCard.svelte';
-  import VmSharedFoldersCard from '$lib/components/vm-detail/VmSharedFoldersCard.svelte';
-  import VmCloudInitCard from '$lib/components/vm-detail/VmCloudInitCard.svelte';
-  import VmFirewallCard from '$lib/components/vm-detail/VmFirewallCard.svelte';
-  import VmHistoryCard from '$lib/components/vm-detail/VmHistoryCard.svelte';
-  import VmAlertsCard from '$lib/components/vm-detail/VmAlertsCard.svelte';
-  import VmGuestCard from '$lib/components/vm-detail/VmGuestCard.svelte';
-  import VmHardwareCard from '$lib/components/vm-detail/VmHardwareCard.svelte';
-  import VmScheduleCard from '$lib/components/vm-detail/VmScheduleCard.svelte';
   import { vmDiskPools, deployablePools, movablePools } from '$lib/purpose.js';
   import { isContainer } from '$lib/utils/computeType.js';
-  import { networkLabel, networkLabelFor } from '$lib/utils/networkLabel.js';
+  import { networkOptionLabel } from '$lib/utils/networkLabel.js';
   import { vmIps } from '$lib/utils/vmIps.js';
-  import { formatRate, formatBytes } from '$lib/utils/format.js';
   import { events } from '$lib/stores/events.svelte.js';
   import { navigate, getRoute } from '$lib/router.svelte.js';
   import { toast } from '$lib/components/ui/toast';
@@ -59,9 +29,45 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import DeleteVmDialog from '$lib/components/DeleteVmDialog.svelte';
   import BatchCloneModal from '$lib/components/BatchCloneModal.svelte';
+  import BlockCard from '$lib/components/BlockCard.svelte';
+  import TerminalPanel from '$lib/components/TerminalPanel.svelte';
+  import VmAlertsTab from '$lib/components/vm-detail/VmAlertsTab.svelte';
+  import VmScheduleTab from '$lib/components/vm-detail/VmScheduleTab.svelte';
+  import VmHistoryTab from '$lib/components/vm-detail/VmHistoryTab.svelte';
+  import VmFirewallTab from '$lib/components/vm-detail/VmFirewallTab.svelte';
+  import VmConsoleTab from '$lib/components/vm-detail/VmConsoleTab.svelte';
+  import VmMetricsTab from '$lib/components/vm-detail/VmMetricsTab.svelte';
+  import VmSnapshotsTab from '$lib/components/vm-detail/VmSnapshotsTab.svelte';
+  import VmGuestTab from '$lib/components/vm-detail/VmGuestTab.svelte';
+  import VmCloudInitTab from '$lib/components/vm-detail/VmCloudInitTab.svelte';
+  import VmOverviewCard from '$lib/components/vm-detail/VmOverviewCard.svelte';
+  import VmHardwareTab from '$lib/components/vm-detail/VmHardwareTab.svelte';
+  import VmDisksCard from '$lib/components/vm-detail/VmDisksCard.svelte';
+  import VmSharedFoldersCard from '$lib/components/vm-detail/VmSharedFoldersCard.svelte';
+  import VmNetCard from '$lib/components/vm-detail/VmNetCard.svelte';
+  import VmUsbCard from '$lib/components/vm-detail/VmUsbCard.svelte';
+  import VmPciCard from '$lib/components/vm-detail/VmPciCard.svelte';
   import * as Dialog from '$lib/components/ui/dialog';
-  import Chart from '$lib/components/Chart.svelte';
   import Switch from '$lib/components/Switch.svelte';
+  import RemoteNodeBanner from '$lib/components/RemoteNodeBanner.svelte';
+  import { fetchConsoleFile, consoleFileErrorText, saveBlob } from '$lib/utils/consoleFile.js';
+  import RemoteUnsupportedNotice from '$lib/components/RemoteUnsupportedNotice.svelte';
+  import MoveMemberDialog from '$lib/components/MoveMemberDialog.svelte';
+  import {
+    isRemoteVm,
+    isRemoteUnsupported,
+    tabSupport,
+    findNode,
+    needsClusterAccess,
+    vmHv,
+    remoteLoadUnsupported,
+  } from '$lib/utils/remoteRoutes.js';
+  import { vmNodeName } from '$lib/utils/nodes.js';
+  import { safeStorage } from '$lib/utils/storage.js';
+  import HaToggle from '$lib/components/HaToggle.svelte';
+  import { clusterModule, refreshClusterModule } from '$lib/stores/clusterModule.svelte.js';
+  import { haWorkloads, refreshHaWorkloads } from '$lib/stores/haWorkloads.svelte.js';
+  import { isHaManaged } from '$lib/utils/haWorkloads.js';
   import {
     Play,
     PowerOff,
@@ -78,21 +84,53 @@
     KeyRound,
   } from '@lucide/svelte';
 
-  let { vmId } = $props();
+  let { vmId, node, hv = '' } = $props();
+
+  // Cluster node the VM lives on (empty/local = local hypervisor). Used to
+  // route every API call for this VM to the owning node.
+  const vmNode = $derived(node && node !== 'local' ? node : '');
+  // hv selector sent with every per-VM call that names the node: the route's
+  // hv, else the loaded VM's. Without hv=incus an Incus member's instance
+  // would take the libvirt/SSH path on the backend (409 no_key).
+  const vmHvSel = $derived(hv === 'kvm' || hv === 'incus' ? hv : vmHv(vm));
 
   let vm = $state(null);
+  // Registry node of a remote VM (for its banner / the link to its own UI),
+  // last load error (typed codes drive the Cluster access shortcut) and the
+  // Incus members offered by "Move to member".
+  let clusterNodes = $state([]);
+  let loadError = $state(null);
+  let incusMembers = $state([]);
+  let showMoveMember = $state(false);
+  const remoteVm = $derived(isRemoteVm(vm));
+  const registryNode = $derived(findNode(clusterNodes, vm));
+  const isIncusInstance = $derived(vm?.hypervisor === 'incus');
+  const localNodeName = $derived(clusterNodes.find((n) => n.type === 'local')?.name || 'local');
+  const nodeLabel = $derived(vmNodeName(vm, clusterNodes, localNodeName));
+  const canMoveMember = $derived(
+    isIncusInstance && !remoteVm && auth.isAdmin() && incusMembers.length > 1
+  );
+  const tabBlocked = (id) => tabSupport(id, vm) === 'none';
+  const vmLocked = $derived(isHaManaged(vm, haWorkloads.workloads));
   // v1.4 Fase 4: an LXD container has no KVM concepts (no chipset/UEFI/
   // TPM, no cdrom, no VNC, no per-disk attach). Sections and controls
   // below are gated on this derived flag (PLAN-LXD 5.4).
   const isContainerVm = $derived(vm && isContainer(vm));
   let snapshots = $state([]);
   let bootDevice = $state('hd');
+  let hardwareTabRef = $state();
   let loading = $state(true);
   let error = $state('');
   let actionLoading = $state('');
   // Firewall rules + port forwards (local editing state).
   let fwRules = $state([]);
   let fwForwards = $state([]);
+  // Class-L panels of a VM on another node (8.29 #1/#2): known up front from
+  // the route classes, or learnt from a 501 that still slips through.
+  let fwLoad501 = $state(false);
+  let schedLoad501 = $state(false);
+  const fwUnsupported = $derived(remoteLoadUnsupported(vm, 'firewall') || fwLoad501);
+  const schedUnsupported = $derived(remoteLoadUnsupported(vm, 'schedule') || schedLoad501);
   // VM metadata (template flag, owner, etc.).
   let vmMeta = $state(null);
   // Power & Snapshot schedule.
@@ -126,9 +164,14 @@
   // the previous value.
   let autostartSaving = $state(false);
 
+  let snapName = $state('');
+  let snapDesc = $state('');
+  let snapMemory = $state(false);
+
   // Metrics (Phase 21): in-memory time series per metric, updated via
   // SSE and on mount via a single REST fetch.
   let metrics = $state(null);
+  let metricsUnsupported = $state(false);
   const last60 = (arr) => (Array.isArray(arr) ? arr.slice(-60) : []);
   const cpuPoints = $derived(last60(metrics?.cpu?.points));
   const ramPoints = $derived(last60(metrics?.ram?.points));
@@ -137,16 +180,80 @@
   const netRxPoints = $derived(last60(metrics?.net_rx?.points));
   const netTxPoints = $derived(last60(metrics?.net_tx?.points));
 
+  // QEMU guest-agent telemetry is loaded by VmGuestTab itself (this page
+  // used to ask for /guest-info a second time when the tab was opened).
 
+  const networkModels = [
+    { value: 'virtio', label: 'virtio (recommended)' },
+    { value: 'e1000e', label: 'e1000e (Intel, ideal for Windows)' },
+    { value: 'e1000', label: 'e1000 (legacy Intel)' },
+    { value: 'rtl8139', label: 'rtl8139 (Realtek, very compatible)' },
+    { value: 'pcnet', label: 'pcnet (AMD, legacy)' },
+  ];
 
+  // Add Disk state
+  let showAddDisk = $state(false);
+  let aDiskDevice = $state('disk');
+  let aDiskBus = $state('virtio');
+  let aDiskSize = $state(10);
+  let aDiskPool = $state('webkvm-disks');
+  let aDiskISO = $state('');
+  let aDiskFormat = $state('qcow2');
+  let aDiskVolumes = $state([]);
+  let aDiskExistingVol = $state('');
+  let aDiskZVol = $state('');
+  let aDiskZVols = $state([]);
+  let aDiskZVolsLoading = $state(false);
+  let aDiskZVolCustom = $state(false);
+  // Result of probing the selected existing disk (null = not probed yet).
+  // Used to warn that the image already contains data before attaching.
+  let aDiskProbe = $state(null);
+  let aDiskProbing = $state(false);
+  let aDiskForce = $state(false);
+  let aDiskWWN = $state('');
+  let aDiskSerial = $state('');
+  let aDiskAlias = $state('');
 
   // Change ISO state
   let showChangeISO = $state(false);
   let cISOTarget = $state('');
   let cISOSource = $state('');
-  // First cdrom of the VM — drives the quick ISO row on the overview
-  // tab (null when the VM has no cdrom at all).
-  const cdromDisk = $derived((vm?.disks || []).find((d) => d.device === 'cdrom') || null);
+
+  // Resize Disk state
+  let showResizeDisk = $state(false);
+  let resizeDiskTarget = $state('');
+  let resizeDiskSize = $state(10);
+  let resizeDiskCurrent = $state(0);
+
+  // Change Disk Bus state
+  let showChangeBus = $state(false);
+  let changeBusTarget = $state('');
+  let changeBusCurrent = $state('');
+  let changeBusNew = $state('virtio');
+
+  // Add Net state
+  let showAddNet = $state(false);
+  let aNetNetwork = $state('default');
+  // Remote VM, ADVANCED: libvirt 10 nodes cannot list their bridges, so the
+  // operator types the exact bridge name instead of picking a libvirt network.
+  const NIC_BRIDGE_RE = /^[A-Za-z0-9._-]{1,15}$/;
+  let aNetCustom = $state('');
+  let nicAdvanced = $state(false);
+  const aNetCustomValue = $derived(aNetCustom.trim());
+  const aNetCustomError = $derived(
+    aNetCustomValue &&
+      (!NIC_BRIDGE_RE.test(aNetCustomValue) ||
+        aNetCustomValue === '.' ||
+        aNetCustomValue.includes('..'))
+      ? t('vmCreate.bridgeInvalid')
+      : ''
+  );
+  function setNicAdvanced(v) {
+    nicAdvanced = v;
+    safeStorage.setItem('webkvm.createWizardMode', v ? 'advanced' : 'easy');
+  }
+  let aNetModel = $state('virtio');
+  let aNetVlanTag = $state('');
 
   // Clone state
   let showClone = $state(false);
@@ -154,7 +261,6 @@
   let cName = $state('');
   let cPool = $state('webkvm-disks');
   let cLinked = $state(false);
-  let cKeepMAC = $state(false);
 
   // Move-storage state. Unlike a clone this produces no new instance:
   // the same VM ends up with its disks in a different pool.
@@ -192,7 +298,7 @@
   let identityTab = $state('alias'); // 'alias' | 'cover' | 'network' | 'notes' | 'groups'
   let eAlias = $state('');
   let eNotes = $state('');
-  let eNotesOriginal = $state(''); // tracks the last-saved value for blur autosave
+  let eNotesOriginal = $state('');
   // Selected group names for this VM. A Set, not free text — a group
   // name can itself contain spaces (e.g. "APPS WEBS"), and the old
   // comma-or-space-separated text field silently split those into
@@ -228,9 +334,6 @@
 
   let pools = $state([]);
   let networks = $state([]);
-  // Existing Linux bridges on the host (vmbr*/br*/...): the "host
-  // bridges" group of the change-network picker. Fails soft to [].
-  let hostBridges = $state([]);
   let isos = $state([]);
   // Current user's network allowlist (null until loaded). Empty/absent or
   // admin = every network; otherwise restricts the dropdowns below. Mirrors
@@ -251,7 +354,11 @@
   const sectionTabs = $derived(
     [
       { id: 'overview', label: t('vmDetail.overview') },
-      { id: 'terminal', label: isContainerVm ? 'Terminal Shell' : 'Consola Serie' },
+      !isContainerVm ? { id: 'console', label: t('vms.openConsole') } : null,
+      {
+        id: 'terminal',
+        label: isContainerVm ? t('terminal.terminalShellTab') : t('terminal.serialTab'),
+      },
       { id: 'hardware', label: t('vmDetail.hardware') },
       !isContainerVm ? { id: 'cloudinit', label: 'Cloud-Init' } : null,
       { id: 'disks', label: t('vmDetail.disks') },
@@ -261,9 +368,24 @@
       !isContainerVm ? { id: 'guest', label: t('vmDetail.guestTab') } : null,
       { id: 'history', label: t('vmDetail.history') },
       { id: 'alerts', label: t('vmDetail.alerts') },
-      { id: 'snaps', label: t('vmDetail.snapshots') },
+      !isContainerVm ? { id: 'snaps', label: t('vmDetail.snapshots') } : null,
     ].filter(Boolean)
   );
+
+  // The serial WebSocket opens only once its tab is shown for a running VM
+  // (8.29 #5): a stopped VM used to open /serial on every detail load, wait
+  // 30 s for serial_grace_exhausted and write console.serial.open to the
+  // audit log. Once opened it stays mounted so switching tabs keeps it.
+  let serialWanted = $state(false);
+  $effect(() => {
+    if (
+      !serialWanted &&
+      activeSection === 'terminal' &&
+      (vm?.state === 'running' || vm?.state === 'paused')
+    ) {
+      serialWanted = true;
+    }
+  });
 
   function gotoSerial() {
     activeSection = 'terminal';
@@ -276,6 +398,12 @@
   }
 
   async function openConsole(mode = 'vnc') {
+    // /console/{id} does not go through node dispatch: a VM on another
+    // node uses the in-page console (noVNC tab / .vv download) instead.
+    if (remoteVm) {
+      activeSection = 'console';
+      return;
+    }
     try {
       const { vnc_ticket } = await api.getVNCTicket(vmId);
       const modeParam = mode === 'spice' ? '&mode=spice' : '';
@@ -310,6 +438,12 @@
   }
 
   onMount(() => {
+    nicAdvanced = safeStorage.getItem('webkvm.createWizardMode') === 'advanced';
+    if (auth.isAdmin()) {
+      refreshClusterModule().then(() => {
+        if (clusterModule.enabled) refreshHaWorkloads();
+      });
+    }
     // A route without an id (e.g. an inaccessible VM link) must not
     // fire /api/vms/undefined/* requests.
     if (!vmId) {
@@ -317,8 +451,9 @@
       return;
     }
     loadCapabilities();
+    // Metrics are asked for by load() once the VM is known: a remote VM's
+    // /metrics is class L (501) and must not be requested at all.
     load();
-    loadMetrics();
     // Deep link: /vms/:id?serial=1 scrolls to the embedded serial console.
     if (getRoute().query?.serial === '1') later(gotoSerial, 400);
     const offMetrics = events.onVmMetrics((e) => {
@@ -332,7 +467,7 @@
       if (vm && vm.state !== e.state) {
         vm = { ...vm, state: e.state, name: e.name || vm.name };
         // Light refetch to update uptime/ip
-        load(true);
+        load(true, true);
       }
     });
     let unsubscribed = false;
@@ -363,64 +498,150 @@
     timers = [];
   }
 
+  // Set once the page is left: loads that answer afterwards drop their
+  // result (writing state and then reading a $derived such as remoteVm of a
+  // destroyed component is Svelte's `derived_inert`).
+  let destroyed = false;
   onDestroy(() => {
+    destroyed = true;
     unsubscribeEvents();
     clearAllTimers();
   });
 
+  let metricsRequested = false;
   async function loadMetrics() {
-    if (!vmId || deleting) return;
+    // Remote VMs: the metrics sampler only knows local domains (the route
+    // answers 501), so do not ask and do not spin on "collecting samples".
+    if (!vmId || deleting || remoteLoadUnsupported(vm, 'metrics')) return;
     try {
-      metrics = await api.getVMMetrics(vmId);
-    } catch {
+      const m = await api.getVMMetrics(vmId);
+      if (destroyed) return;
+      metrics = m;
+    } catch (e) {
+      if (destroyed) return;
       metrics = null;
+      if (isRemoteUnsupported(e)) metricsUnsupported = true;
     }
   }
 
-  async function load(silent = false) {
-    if (!vmId || deleting) return;
+  // Registry nodes (admin) and Incus members: only what the banner and the
+  // move dialog need; failures are not fatal.
+  async function loadRemoteContext() {
+    if (!auth.isAdmin()) return;
+    try {
+      const res = await api.listNodes();
+      if (destroyed) return;
+      clusterNodes = res?.nodes || res || [];
+    } catch {
+      clusterNodes = [];
+    }
+    if (destroyed) return;
+    if (vm?.hypervisor === 'incus' && !isRemoteVm(vm)) {
+      try {
+        const c = await api.getIncusClusterMembers();
+        incusMembers = c?.members || [];
+      } catch {
+        incusMembers = [];
+      }
+    }
+  }
+
+  let seenReconnect = events.reconnectVersion;
+  $effect(() => {
+    const version = events.reconnectVersion;
+    if (version !== seenReconnect) {
+      seenReconnect = version;
+      untrack(() => load(true, true));
+    }
+  });
+
+  let loadFlight = null;
+  let queuedLoad = null;
+  function load(silent = false, snapshotOnly = false) {
+    if (!vmId || deleting || destroyed) return Promise.resolve();
+    if (loadFlight) {
+      queuedLoad = {
+        silent: (queuedLoad?.silent ?? true) && silent,
+        snapshotOnly: (queuedLoad?.snapshotOnly ?? true) && snapshotOnly,
+      };
+      return loadFlight;
+    }
+    let options = { silent, snapshotOnly };
+    loadFlight = (async () => {
+      do {
+        queuedLoad = null;
+        await loadSnapshot(options);
+        options = queuedLoad;
+      } while (options && !destroyed && !deleting);
+    })().finally(() => (loadFlight = null));
+    return loadFlight;
+  }
+
+  async function loadSnapshot({ silent, snapshotOnly }) {
     if (!silent) loading = true;
     error = '';
+    const autostartBeforeLoad = vm?.autostart;
     try {
       const [vmData, snapData, bootData] = await Promise.all([
-        api.getVM(vmId),
-        api.listSnapshots(vmId).catch(() => []),
-        api.getBootDevice(vmId).catch(() => ({ boot_device: 'hd' })),
+        api.getVM(vmId, vmNode, hv),
+        api.listSnapshots(vmId, vmNode, vmHvSel).catch(() => []),
+        snapshotOnly ? null : api.getBootDevice(vmId).catch(() => ({ boot_device: 'hd' })),
       ]);
-      vm = vmData;
+      if (destroyed || deleting) return;
+      const autostartChanged = autostartSaving || vm?.autostart !== autostartBeforeLoad;
+      vm = snapshotOnly && autostartChanged ? { ...vmData, autostart: vm?.autostart } : vmData;
+      if (snapshotOnly && vmMeta) {
+        vm = {
+          ...vm,
+          alias: vmMeta.alias || '',
+          cover: vmMeta.cover || '',
+          groups: vmMeta.groups || [],
+        };
+      }
+      loadError = null;
       snapshots = snapData;
-      if (bootData) bootDevice = bootData.boot_device;
-      api
-        .getVMMeta(vmId)
-        .then((m) => (vmMeta = m))
-        .catch(() => {});
-      api
-        .getVMFirewall(vmId)
-        .then((fw) => {
-          fwRules = (fw.rules || []).map((r) => ({ ...r }));
-          fwForwards = (fw.forwards || []).map((f) => ({ ...f }));
-        })
-        .catch(() => {});
-      api
-        .getVMSchedule(vmId)
-        .then((sc) => {
-          schedStart = sc.start_cron || '';
-          schedStop = sc.stop_cron || '';
-          schedSnap = sc.snapshot_cron || '';
-          schedSnapMax = sc.snapshot_max || 3;
-        })
-        .catch(() => {});
+      if (bootData?.boot_device) bootDevice = bootData.boot_device;
+      if (!metricsRequested) {
+        metricsRequested = true;
+        loadMetrics();
+      }
+      // Background convergence must not replace unsaved boot/firewall/schedule edits.
+      if (snapshotOnly) return;
+      loadRemoteContext();
+      // Class-L reads of a remote VM are skipped (they answer 501).
+      if (!remoteLoadUnsupported(vmData, 'firewall')) {
+        api
+          .getVMFirewall(vmId)
+          .then((fw) => {
+            if (destroyed) return;
+            fwRules = (fw.rules || []).map((r) => ({ ...r }));
+            fwForwards = (fw.forwards || []).map((f) => ({ ...f }));
+          })
+          .catch((e) => {
+            if (!destroyed && isRemoteUnsupported(e)) fwLoad501 = true;
+          });
+      }
+      if (!remoteLoadUnsupported(vmData, 'schedule')) {
+        api
+          .getVMSchedule(vmId)
+          .then((sc) => {
+            if (destroyed) return;
+            schedStart = sc.start_cron || '';
+            schedStop = sc.stop_cron || '';
+            schedSnap = sc.snapshot_cron || '';
+            schedSnapMax = sc.snapshot_max || 3;
+          })
+          .catch((e) => {
+            if (!destroyed && isRemoteUnsupported(e)) schedLoad501 = true;
+          });
+      }
       Promise.all([
         api
-          .listNetworks()
+          .listNetworks(remoteVm ? vmNode : undefined)
           .then((n) => (networks = n))
           .catch(() => {}),
         api
-          .listHostBridges()
-          .then((b) => (hostBridges = b))
-          .catch(() => (hostBridges = [])),
-        api
-          .listPools()
+          .listPools(remoteVm ? vmNode : undefined)
           .then((p) => (pools = p))
           .catch(() => {}),
         api
@@ -431,12 +652,13 @@
           .me()
           .then((me) => (myAllowedNetworks = me?.allowed_networks || []))
           .catch(() => (myAllowedNetworks = [])),
+        // One metadata GET per load: it feeds vmMeta (app info) and keeps
+        // alias/cover/groups in sync after detail reloads.
         api
-          .getVMMeta(vmId)
+          .getVMMeta(vmId, vmNode, vmHvSel)
           .then((m) => {
-            // Cover changes are picked up by re-render, alias/groups
-            // in vm are already populated from ListVMs. We only need
-            // to keep them in sync after detail reloads.
+            if (destroyed) return;
+            vmMeta = m;
             if (vm && m) {
               vm = { ...vm, alias: m.alias || '', cover: m.cover || '', groups: m.groups || [] };
             }
@@ -444,6 +666,7 @@
           .catch(() => {}),
       ]);
     } catch (e) {
+      if (destroyed || deleting) return;
       if (
         e.status === 403 ||
         (e.message && (e.message.toLowerCase().includes('forbidden') || e.message.includes('403')))
@@ -454,8 +677,9 @@
         return;
       }
       error = e.message;
+      loadError = e;
     } finally {
-      if (!silent) loading = false;
+      if (!destroyed && !silent) loading = false;
     }
   }
 
@@ -466,7 +690,7 @@
     notesStatus = '';
     notesError = '';
     try {
-      const meta = await api.getVMMeta(vmId);
+      const meta = await api.getVMMeta(vmId, vmNode, vmHvSel);
       eAlias = meta.alias || '';
       eNotes = meta.notes || '';
       eNotesOriginal = meta.notes || '';
@@ -517,11 +741,16 @@
     savingIdentity = true;
     try {
       const groups = Array.from(eGroupsSet);
-      await api.updateVMMeta(vmId, {
-        alias: eAlias,
-        notes: eNotes,
-        groups: groups,
-      });
+      await api.updateVMMeta(
+        vmId,
+        {
+          alias: eAlias,
+          notes: eNotes,
+          groups: groups,
+        },
+        vmNode,
+        vmHvSel
+      );
       eNotesOriginal = eNotes;
       vm = { ...vm, alias: eAlias, groups };
       toast.success('Identity updated');
@@ -537,15 +766,14 @@
     }
   }
 
-  // Notes blur-autosave: only fires if the value actually changed since
-  // the last save (openIdentity / successful save updates eNotesOriginal).
   async function saveNotesIfChanged() {
     if (eNotes === eNotesOriginal) return;
+    const notes = eNotes;
     notesStatus = 'saving';
     notesError = '';
     try {
-      await api.updateVMMeta(vmId, { notes: eNotes });
-      eNotesOriginal = eNotes;
+      await api.updateVMMeta(vmId, { notes }, vmNode, vmHvSel);
+      eNotesOriginal = notes;
       notesStatus = 'saved';
       later(() => {
         if (notesStatus === 'saved') notesStatus = '';
@@ -673,7 +901,7 @@
       return;
     }
     try {
-      await api.updateNetIface(vmId, mac, payload);
+      await api.updateNetIface(vmId, mac, payload, vmNode, vmHvSel);
       toast.success(t('vmDetail.networkInterfaceUpdated'));
       await load();
       // Re-seed the edit state for the (possibly new) MAC.
@@ -705,8 +933,8 @@
     actionLoading = 'netlink';
     try {
       const nextState = iface.link_state === 'down' ? 'up' : 'down';
-      await api.updateNetIface(vmId, iface.mac, { link_state: nextState });
-      toast.success(nextState === 'up' ? 'Cable de red conectado' : 'Cable de red desconectado');
+      await api.updateNetIface(vmId, iface.mac, { link_state: nextState }, vmNode, vmHvSel);
+      toast.success(nextState === 'up' ? t('vms.networkConnected') : t('vms.networkDisconnected'));
       await load();
     } catch (e) {
       toast.error(e.message);
@@ -715,88 +943,13 @@
     }
   }
 
-  // Model change redefines the NIC, so it only works on a shut-off VM.
-  // The select is disabled while running; requireShutoff is the belt to
-  // that suspenders.
-  async function changeNetModel(iface) {
-    if (!iface?.mac) return;
-    if (!requireShutoff(t('vmDetail.requireShutoffChangeNetModel'))) {
-      await load(); // restore the previous model in the select
-      return;
-    }
-    actionLoading = 'netmodel';
-    try {
-      await api.updateNetIface(vmId, iface.mac, { model: iface.model });
-      toast.success(t('vmDetail.netModelChanged'));
-      await load();
-    } catch (e) {
-      toast.error(e.message);
-      await load();
-    } finally {
-      actionLoading = '';
-    }
-  }
-
-  // Change the interface's source (WebKVM network or host bridge). The
-  // PATCH takes just { network: <name> }: the backend decides libvirt
-  // network vs Linux bridge by probing the name on the host. Network and
-  // bridge changes apply live on a running VM (with a transparent
-  // detach+attach fallback), so on a running VM we confirm first — the
-  // interface is reconnected and connectivity drops for a moment.
-  async function applyNetNetwork(iface, value) {
-    const sep = value.indexOf(':');
-    const kind = value.slice(0, sep);
-    const name = value.slice(sep + 1);
-    // The PATCH carries the plain name either way: the backend switches
-    // between <source network='…'/> and <source bridge='…'/> by probing
-    // whether the name is a real Linux bridge on the host.
-    actionLoading = 'netchange-' + iface.mac;
-    try {
-      await api.updateNetIface(vmId, iface.mac, { network: name });
-      toast.success(t('vmDetail.networkChanged'));
-      await load();
-    } catch (e) {
-      toast.error(e.message);
-      await load(); // restore the previous source in the select
-    } finally {
-      actionLoading = '';
-    }
-  }
-
-  function changeNetNetwork(iface, value) {
-    if (!iface?.mac || !value) return;
-    if (vm.state === 'running' || vm.state === 'paused') {
-      askConfirm({
-        title: t('vmDetail.changeNetworkTitle'),
-        description: t('vmDetail.changeNetworkDesc'),
-        confirmLabel: t('common.confirm'),
-        onConfirm: async () => {
-          confirmState.loading = true;
-          await applyNetNetwork(iface, value);
-          confirmState.open = false;
-          confirmState.loading = false;
-        },
-      });
-      return;
-    }
-    applyNetNetwork(iface, value);
+  function openEdit(tab = 'general') {
+    activeSection = 'hardware';
+    hardwareTabRef?.openEdit(tab);
   }
 
   function askConfirm(opts) {
     confirmState = { ...opts, open: true, loading: false };
-  }
-
-  // The edit form lives in VmHardwareCard. These request an edit
-  // session (seeding the form from the current VM) and jump to the
-  // hardware tab, as the inline editor always did.
-  let hwEditRequest = $state(null);
-  function openEdit() {
-    activeSection = 'hardware';
-    hwEditRequest = { tab: 'general', n: (hwEditRequest?.n || 0) + 1 };
-  }
-  function openEditTab(tab = 'general') {
-    activeSection = 'hardware';
-    hwEditRequest = { tab, n: (hwEditRequest?.n || 0) + 1 };
   }
 
   // Delete flow: see lib/components/DeleteVmDialog.svelte. VmDetail only
@@ -812,7 +965,7 @@
   // that used to render a second, dead error panel.
   $effect(() => {
     const onErr = (e) => {
-      const msg = (e && (e.message || e.reason)) || 'error desconocido';
+      const msg = (e && (e.message || e.reason)) || t('vms.unknownError');
       console.error('[WebKVM UI]', e);
       try {
         toast.error('JS: ' + msg, { duration: 0 });
@@ -864,6 +1017,10 @@
   }
 
   async function doAction(action) {
+    if (vmLocked) {
+      toast.error(t('haWorkloads.lockedByHa'));
+      return;
+    }
     if (action === 'forceOffVM') {
       askConfirm({
         title: t('vmDetail.forceOffTitle'),
@@ -923,7 +1080,7 @@
     const previous = vm.autostart;
     autostartSaving = true;
     try {
-      await api.setVMAutostart(vmId, next);
+      await api.setVMAutostart(vmId, next, vmNode, vmHvSel);
       // Reflect the new value on the VM object so any other
       // UI reading vm.autostart (e.g. a future list view
       // badge) stays in sync.
@@ -941,14 +1098,19 @@
   }
 
   async function doActionRun(action) {
+    if (vmLocked) {
+      toast.error(t('haWorkloads.lockedByHa'));
+      return;
+    }
     actionLoading = action;
     try {
+      let result;
       if (action === 'forceRebootVM') {
-        await api.forceOffVM(vmId);
+        await api.forceOffVM(vmId, vmNode, vmHvSel);
         await waitForState('shutoff', 30000);
-        await api.startVM(vmId);
+        await api.startVM(vmId, vmNode, vmHvSel);
       } else {
-        await api[action](vmId);
+        result = await api[action](vmId, vmNode, vmHvSel);
       }
       const labels = {
         startVM: t('vmDetail.actionStarted'),
@@ -959,22 +1121,27 @@
         resumeVM: t('vmDetail.actionResumed'),
         forceOffVM: t('vmDetail.actionForceOff'),
       };
-      toast.success(
-        t('vmDetail.vmActionToast', { label: labels[action] || t('vmDetail.actionUpdated') })
-      );
-      confirmState.open = false;
+      if (action === 'shutdownVM' && result?.confirmed === false) {
+        toast.warning(t('vmDetail.vmActionToast', { label: t('vmDetail.actionNotConfirmed') }));
+      } else {
+        toast.success(
+          t('vmDetail.vmActionToast', { label: labels[action] || t('vmDetail.actionUpdated') })
+        );
+      }
       await load();
     } catch (e) {
       toast.error(e.message, { duration: 0 });
     } finally {
       actionLoading = '';
+      confirmState.open = false;
+      confirmState.loading = false;
     }
   }
 
   async function waitForState(targetState, timeoutMs = 30000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const cur = await api.getVM(vmId);
+      const cur = await api.getVM(vmId, vmNode, vmHvSel);
       if (cur.state === targetState) return;
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -990,7 +1157,7 @@
     const previous = !!vmMeta.shared;
     shareSaving = true;
     try {
-      const m = await api.updateVMMeta(vmId, { shared: next });
+      const m = await api.updateVMMeta(vmId, { shared: next }, vmNode, vmHvSel);
       vmMeta = m && typeof m === 'object' ? m : { ...vmMeta, shared: next };
       toast.success(next ? t('vmDetail.shareTemplateOn') : t('vmDetail.shareTemplateOff'), {
         duration: 3000,
@@ -1003,38 +1170,18 @@
     }
   }
 
-  // Eject-ISO-on-shutdown flag lives in VM meta. Older backends may not
-  // know the field yet: they either return the meta unchanged or reject
-  // the PUT — both are handled without breaking the toggle.
-  async function toggleEjectIsoOnShutdown(next) {
-    if (!vmId) return;
-    const previous = !!vmMeta?.eject_iso_on_shutdown;
-    vmMeta = { ...(vmMeta || {}), eject_iso_on_shutdown: next };
-    actionLoading = 'ejectmeta';
-    try {
-      const m = await api.updateVMMeta(vmId, { eject_iso_on_shutdown: next });
-      vmMeta = m && typeof m === 'object' ? m : { ...vmMeta, eject_iso_on_shutdown: next };
-      toast.success(t('vmDetail.ejectIsoOnShutdownSaved'), { duration: 3000 });
-    } catch (e) {
-      vmMeta = { ...(vmMeta || {}), eject_iso_on_shutdown: previous };
-      toast.error(e.message);
-    } finally {
-      actionLoading = '';
-    }
-  }
-
   async function toggleTemplate() {
     if (!vmId || vm.state !== 'shutoff') return;
     actionLoading = 'template';
     try {
       if (vmMeta?.template) {
-        await api.unsetVMTemplate(vmId);
+        await api.unsetVMTemplate(vmId, vmNode, vmHvSel);
         toast.success(t('vmDetail.unsetTemplateDone'));
       } else {
-        await api.makeVMTemplate(vmId);
+        await api.makeVMTemplate(vmId, vmNode, vmHvSel);
         toast.success(t('vmDetail.makeTemplateDone'));
       }
-      const m = await api.getVMMeta(vmId);
+      const m = await api.getVMMeta(vmId, vmNode, vmHvSel);
       vmMeta = m;
     } catch (e) {
       toast.error(e.message);
@@ -1061,59 +1208,43 @@
     }
   }
 
-  // Returns true on success so the snapshots card can clear its form
-  // (the original inline version cleared it only after a successful
-  // create). On error the toast is shown and the form keeps its values.
-  async function createSnapshot(payload) {
+  async function createSnapshot() {
+    if (!snapName) return;
     actionLoading = 'snapshot';
     try {
-      const res = await api.createSnapshot(vmId, {
-        name: payload.name,
-        description: payload.description,
-        memory: payload.memory,
-      });
+      const res = await api.createSnapshot(
+        vmId,
+        { name: snapName, description: snapDesc, memory: snapMemory },
+        vmNode,
+        vmHvSel
+      );
       await api.waitJob(res.job, {
-        title: `Creando instantánea: ${payload.name} (${vm?.name || vmId})`,
+        title: t('taskCenter.creatingSnapshot', { name: `${snapName} (${vm?.name || vmId})` }),
         kind: 'snapshot',
       });
+      snapName = '';
+      snapDesc = '';
+      snapMemory = false;
       toast.success(t('vmDetail.snapshotCreated'));
       await load();
-      return true;
     } catch (e) {
       toast.error(e.message);
-      return false;
     } finally {
       actionLoading = '';
     }
   }
 
-  async function revertSnapshot(sid, isCurrent = false) {
-    // Reverting no longer requires a shutoff VM: a snapshot with memory
-    // state reverts live inside the running guest, and for a disk-only
-    // one the backend passes REVERT_FORCE so libvirt stops the VM
-    // itself and leaves it off. Spell out which of the two will happen.
-    const node = snapshots.find((s) => s.name === sid || s.id === sid);
-    let desc;
-    if (node?.has_memory) {
-      desc = t('vmDetail.revertLiveDesc');
-    } else if (vm && vm.state !== 'shutoff') {
-      desc = t('vmDetail.revertRunningDiskOnlyDesc');
-    } else if (isCurrent) {
-      // Reverting the "current" snapshot rolls back to the latest one —
-      // spell that out so the operator isn't surprised.
-      desc = t('vmDetail.revertCurrentSnapshotDesc');
-    } else {
-      desc = t('vmDetail.revertSnapshotDesc');
-    }
+  async function revertSnapshot(sid) {
+    if (!requireShutoff(t('vmDetail.requireShutoffRevertingSnapshot'))) return;
     askConfirm({
       title: t('vmDetail.revertSnapshotTitle'),
-      description: desc,
+      description: t('vmDetail.revertSnapshotDesc'),
       confirmLabel: t('vmDetail.revert'),
       variant: 'destructive',
       onConfirm: async () => {
         confirmState.loading = true;
         try {
-          await api.revertSnapshot(vmId, sid);
+          await api.revertSnapshot(vmId, sid, vmNode, vmHvSel);
           confirmState.open = false;
           toast.success(t('vmDetail.reverted'));
           await load();
@@ -1134,7 +1265,7 @@
       onConfirm: async () => {
         confirmState.loading = true;
         try {
-          await api.deleteSnapshot(vmId, sid);
+          await api.deleteSnapshot(vmId, sid, vmNode, vmHvSel);
           confirmState.open = false;
           toast.success(t('vmDetail.snapshotDeleted'));
           await load();
@@ -1144,6 +1275,120 @@
         }
       },
     });
+  }
+
+  async function loadDiskVolumesForPool() {
+    try {
+      aDiskVolumes = (await api.listVolumes(aDiskPool)) || [];
+    } catch (_e) {
+      aDiskVolumes = [];
+    }
+  }
+
+  async function loadHostZVols() {
+    if (!auth.isAdmin() || isContainerVm) return;
+    aDiskZVolsLoading = true;
+    try {
+      aDiskZVols = (await api.listHostZVols()) || [];
+    } catch (_e) {
+      aDiskZVols = [];
+    } finally {
+      aDiskZVolsLoading = false;
+    }
+  }
+
+  async function probeZVolDisk() {
+    aDiskProbe = null;
+    aDiskForce = false;
+    const name = aDiskZVol?.trim();
+    if (!name) return;
+    const devPath = name.startsWith('/dev/zvol/') ? name : `/dev/zvol/${name}`;
+    aDiskProbing = true;
+    try {
+      aDiskProbe = await api.probeDisk(devPath, false);
+    } catch (_e) {
+      aDiskProbe = null;
+    } finally {
+      aDiskProbing = false;
+    }
+  }
+
+  // Inspect the selected existing disk so we can warn if it already has
+  // data before it is attached. Basic probe (qemu-img) is fast and
+  // always available; never blocks the dialog on failure.
+  async function probeExistingDisk() {
+    aDiskProbe = null;
+    aDiskForce = false;
+    const path = aDiskExistingVol;
+    if (!path) return;
+    aDiskProbing = true;
+    try {
+      aDiskProbe = await api.probeDisk(path, false);
+    } catch (_e) {
+      aDiskProbe = null;
+    } finally {
+      aDiskProbing = false;
+    }
+  }
+
+  async function addDisk() {
+    actionLoading = 'adddisk';
+    try {
+      const data = {
+        device: aDiskDevice === 'existing' || aDiskDevice === 'zvol' ? 'disk' : aDiskDevice,
+        bus: aDiskBus,
+      };
+      if (aDiskDevice === 'cdrom') {
+        data.source = aDiskISO;
+      } else if (aDiskDevice === 'zvol') {
+        const zvolName = aDiskZVol?.trim();
+        if (!zvolName) {
+          toast.error(t('vmDetail.zvolSelectPlaceholder'));
+          actionLoading = '';
+          return;
+        }
+        data.zvol = zvolName;
+        data.format = 'raw';
+        if (aDiskProbe?.has_data && !aDiskForce) {
+          toast.warning(t('vmDetail.diskHasDataWarning'));
+          aDiskProbing = false;
+          actionLoading = '';
+          return;
+        }
+        data.force = aDiskForce;
+      } else if (aDiskDevice === 'existing') {
+        const vol = aDiskVolumes.find((v) => v.path === aDiskExistingVol);
+        data.source = aDiskExistingVol;
+        data.format = vol?.format || 'qcow2';
+        // If the disk holds data and the operator has not confirmed,
+        // surface the same guard the backend enforces instead of a raw
+        // 409 round-trip.
+        if (aDiskProbe?.has_data && !aDiskForce) {
+          toast.warning(t('vmDetail.diskHasDataWarning'));
+          aDiskProbing = false;
+          actionLoading = '';
+          return;
+        }
+        data.force = aDiskForce;
+      } else {
+        data.format = aDiskFormat;
+        data.size_gb = Number(aDiskSize) || 20;
+        data.pool = aDiskPool;
+      }
+      if (aDiskDevice !== 'cdrom') {
+        if (aDiskWWN.trim()) data.wwn = aDiskWWN.trim();
+        if (aDiskSerial.trim()) data.serial = aDiskSerial.trim();
+        if (aDiskAlias.trim()) data.alias = aDiskAlias.trim();
+      }
+      await api.createDisk(vmId, data);
+      showAddDisk = false;
+      toast.success(t('vmDetail.diskAdded'));
+      await load();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      actionLoading = '';
+    }
   }
 
   async function changeISO() {
@@ -1161,13 +1406,32 @@
     }
   }
 
-  // Eject = point the cdrom's source at nothing (empty source), the
-  // same UpdateDisk endpoint the Change ISO dialog uses.
-  async function ejectISO(dev) {
-    actionLoading = 'ejectiso';
+  async function resizeDisk() {
+    if (!resizeDiskTarget) return;
+    if (resizeDiskSize < resizeDiskCurrent) {
+      if (!requireShutoff(t('vmDetail.requireShutoffShrinkingDisk'))) return;
+    }
+    actionLoading = 'resizedisk';
     try {
-      await api.updateDiskSource(vmId, dev, '');
-      toast.success(t('vmDetail.isoEjected'));
+      await api.resizeVmDisk(vm.id, resizeDiskTarget, resizeDiskSize, vmNode, vmHvSel);
+      showResizeDisk = false;
+      toast.success(t('vmDetail.diskResized'));
+      await load();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      actionLoading = '';
+    }
+  }
+
+  async function changeDiskBus() {
+    if (!changeBusTarget || !changeBusNew) return;
+    if (!requireShutoff(t('vmDetail.requireShutoffChangeBus'))) return;
+    actionLoading = 'changebus';
+    try {
+      await api.changeDiskBus(vm.id, changeBusTarget, changeBusNew, vmNode, vmHvSel);
+      showChangeBus = false;
+      toast.success(t('vmDetail.diskBusChanged'));
       await load();
     } catch (e) {
       toast.error(e.message);
@@ -1209,16 +1473,45 @@
       onConfirm: async () => {
         confirmState.loading = true;
         try {
-          await api.deleteDisk(vmId, target);
+          await api.deleteDisk(vmId, target, vmNode, vmHvSel);
           confirmState.open = false;
           toast.success(t('vmDetail.diskRemoved'));
           await load();
         } catch (e) {
-          toast.error(e.message);
+          toast.error(detachErrorMessage(e), { duration: 0 });
           confirmState.loading = false;
         }
       },
     });
+  }
+
+  function detachErrorMessage(e) {
+    return e?.code === 'device_still_attached' ? t('vmDetail.deviceStillAttached') : e.message;
+  }
+
+  async function addNet() {
+    actionLoading = 'addnet';
+    try {
+      const useCustom = remoteVm && nicAdvanced && aNetCustomValue !== '';
+      if (useCustom && aNetCustomError) {
+        toast.error(aNetCustomError);
+        return;
+      }
+      const payload = { network: useCustom ? aNetCustomValue : aNetNetwork, model: aNetModel };
+      if (aNetVlanTag && parseInt(aNetVlanTag, 10) > 0) {
+        payload.vlan_tag = parseInt(aNetVlanTag, 10);
+      }
+      await api.createNetIface(vmId, payload);
+      showAddNet = false;
+      aNetVlanTag = '';
+      aNetCustom = '';
+      toast.success(t('vmDetail.netAdded'));
+      await load();
+    } catch (e) {
+      toast.error(e.message);
+    } finally {
+      actionLoading = '';
+    }
   }
 
   function removeNet(mac) {
@@ -1230,12 +1523,12 @@
       onConfirm: async () => {
         confirmState.loading = true;
         try {
-          await api.deleteNetIface(vmId, mac);
+          await api.deleteNetIface(vmId, mac, vmNode, vmHvSel);
           confirmState.open = false;
           toast.success(t('vmDetail.netRemoved'));
           await load();
         } catch (e) {
-          toast.error(e.message);
+          toast.error(detachErrorMessage(e), { duration: 0 });
           confirmState.loading = false;
         }
       },
@@ -1247,14 +1540,9 @@
     if (!requireShutoff(t('vmDetail.requireShutoffCloning'))) return;
     actionLoading = 'clone';
     try {
-      const res = await api.cloneVM(vmId, {
-        name: cName,
-        pool: cPool,
-        linked: cLinked,
-        keep_mac: cKeepMAC,
-      });
+      const res = await api.cloneVM(vmId, { name: cName, pool: cPool, linked: cLinked });
       const cloned = await api.waitJob(res.job, {
-        title: `Clonando VM: ${vm?.name || vmId} ➔ ${cName}`,
+        title: `Clonando VM: ${vm?.name || vmId} -> ${cName}`,
         kind: 'clone',
       });
       showClone = false;
@@ -1292,7 +1580,7 @@
     try {
       const res = await api.moveVMStorage(vmId, movePool);
       await api.waitJob(res.id, {
-        title: `Moviendo almacenamiento: ${vm?.name || vmId} ➔ ${movePool}`,
+        title: t('vms.movingStorage', { name: vm?.name || vmId, pool: movePool }),
         kind: 'storage',
         // A cross-device copy of a large disk can run well past the
         // default 10-minute ceiling; a timeout here would report
@@ -1328,24 +1616,14 @@
   // Download a .rdp / .vv console file with the session cookie
   // (credentials: include — never a token in the URL), then save it as a blob.
   async function downloadConsoleFile(kind) {
-    const url = kind === 'rdp' ? api.getRDPUrl(vmId) : api.getSPICEUrl(vmId);
+    // node/hv: for a VM on another node the launcher must come from THAT node.
+    const sel = remoteVm ? [vmNode, hv] : [];
+    const url = kind === 'rdp' ? api.getRDPUrl(vmId, ...sel) : api.getSPICEUrl(vmId, ...sel);
     try {
-      const res = await fetch(url, {
-        credentials: 'include',
-      });
-      if (!res.ok)
-        throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
-      const blob = await res.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = objectUrl;
-      a.download = kind === 'rdp' ? `${vm.name || vmId}.rdp` : `${vm.name || vmId}.vv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(objectUrl);
+      const blob = await fetchConsoleFile(url);
+      saveBlob(blob, kind === 'rdp' ? `${vm.name || vmId}.rdp` : `${vm.name || vmId}.vv`);
     } catch (e) {
-      toast.error(e.message);
+      toast.error(consoleFileErrorText(t, e));
     }
   }
 
@@ -1455,21 +1733,17 @@
     navigate('/vms');
   }
 
-  function formatUptime(s) {
-    if (!s) return '—';
-    const d = Math.floor(s / 86400),
-      h = Math.floor((s % 86400) / 3600),
-      m = Math.floor((s % 3600) / 60);
-    const parts = [];
-    if (d) parts.push(d + 'd');
-    if (h) parts.push(h + 'h');
-    if (m) parts.push(m + 'm');
-    return parts.join(' ') || '<1m';
+  function bytesToStr(b) {
+    if (!b) return '0 B';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    let n = b;
+    while (n >= 1024 && i < u.length - 1) {
+      n /= 1024;
+      i++;
+    }
+    return n.toFixed(i > 0 ? 1 : 0) + ' ' + u[i];
   }
-
-  // Build a snapshot tree from the flat list. Roots have parent_name == "".
-  // (buildSnapshotTree/formatSnapshotDate/bytesToStr live in
-  // lib/components/vm-detail/utils.js, shared with the section cards.)
 
   // Deep-link from external routes: ?tab=snapshots or ?tab=hardware
   $effect(() => {
@@ -1497,6 +1771,23 @@
           <span class="text-xs text-muted-foreground font-mono truncate shrink-0">({vm.name})</span>
         {/if}
         <StatusBadge state={vm.state} size="sm" class="shrink-0" />
+        {#if vm.pacemaker_node}
+          <span
+            class="inline-flex shrink-0 items-center rounded border border-border px-2 py-0.5 text-[10px] font-mono text-muted-foreground"
+            title={t('vms.pacemakerNode', { name: vm.pacemaker_node })}
+          >
+            {vm.pacemaker_node}
+          </span>
+        {/if}
+        {#if vmLocked}
+          <span
+            class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning-subtle px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warning"
+            title={t('vms.pacemakerManaged')}
+          >
+            {t('vms.pacemakerBadge')}
+          </span>
+        {/if}
+        <HaToggle {vm} onChanged={() => load(true)} />
         {#if vm.state === 'running' && vmIps(vm).length}
           <span
             class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-accent/10 border border-accent/20 text-accent font-mono truncate shrink-0 max-w-[24rem]"
@@ -1526,7 +1817,7 @@
            share switch + template button overflowed the viewport and
            clipped "Quitar como plantilla". -->
       <div class="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-        {#if auth.isAdmin() && vmMeta?.template}
+        {#if auth.isAdmin() && vmMeta?.template && !remoteVm}
           <div class="max-w-xs min-w-0">
             <Switch
               size="sm"
@@ -1539,20 +1830,47 @@
             />
           </div>
         {/if}
-        <Button
-          size="sm"
-          variant="outline"
-          onclick={toggleTemplate}
-          disabled={vm.state !== 'shutoff' || actionLoading === 'template'}
-        >
-          {vmMeta?.template ? t('vmDetail.unsetTemplate') : t('vmDetail.makeTemplate')}
-        </Button>
+        {#if !remoteVm}
+          <Button
+            size="sm"
+            variant="outline"
+            onclick={toggleTemplate}
+            disabled={vm.state !== 'shutoff' || actionLoading === 'template'}
+          >
+            {vmMeta?.template ? t('vmDetail.unsetTemplate') : t('vmDetail.makeTemplate')}
+          </Button>
+        {/if}
       </div>
     {/if}
   </div>
 
   {#if error && !error.toLowerCase().includes('forbidden')}
-    <Alert variant="error">{error}</Alert>
+    <Alert variant="error">
+      {error}
+      {#if !vm && needsClusterAccess(loadError?.code)}
+        <Button
+          size="sm"
+          variant="outline"
+          class="mt-2 block"
+          data-testid="load-error-access"
+          onclick={() => navigate('/nodes', { query: { focus: 'access' } })}
+        >
+          {t('remote.banner.access')}
+        </Button>
+      {/if}
+    </Alert>
+  {/if}
+
+  {#if vm && (remoteVm || isIncusInstance)}
+    <RemoteNodeBanner
+      {vm}
+      node={registryNode}
+      nodeLabel={remoteVm ? vm.node : nodeLabel}
+      error={loadError}
+    />
+  {/if}
+  {#if remoteVm && vmMeta?.template}
+    <Alert variant="info">{t('vmDetail.remoteTemplateLocalOnly')}</Alert>
   {/if}
 
   {#if loading}
@@ -1566,513 +1884,263 @@
       <!-- Main column -->
       <div class="space-y-5 min-w-0">
         <!-- Overview -->
-        {#snippet sec_overview()}
-          <BlockCard bid="overview" title={t('vmDetail.overview')}>
-            {#snippet headerActions()}
-              {#if auth.canMutate()}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  class="!h-7 !text-xs"
-                  onclick={() => openEditTab('general')}
-                >
-                  <Pencil class="w-3 h-3 mr-1.5" />
-                  {t('vmDetail.editSettings')}
-                </Button>
-              {/if}
-            {/snippet}
-
-            {#if vm.cover}
-              <div
-                class="relative w-full h-32 rounded-xl overflow-hidden border border-border bg-muted/40 shadow-2xs mb-4"
-              >
-                <img src={vm.cover} alt="" class="w-full h-full object-cover" />
-                <div
-                  class="absolute inset-0 bg-gradient-to-t from-background/90 via-background/20 to-transparent flex items-end p-3"
-                >
-                  <div class="flex items-center gap-2">
-                    <span
-                      class="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-background/80 backdrop-blur border border-border/80"
-                    >
-                      {vm.alias || vm.name}
-                    </span>
-                    {#if vm.os_type}
-                      <span
-                        class="text-[11px] px-2 py-0.5 rounded-full bg-accent/20 text-accent font-medium backdrop-blur"
-                      >
-                        {vm.os_type}
-                      </span>
-                    {/if}
-                  </div>
-                </div>
-              </div>
-            {/if}
-
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
-              <div class="border border-border rounded-md p-3 bg-background">
-                <p class="text-2xl font-semibold tnum">{vm.vcpus}</p>
-                <p class="text-xs text-muted-foreground mt-0.5">{t('common.vcpu')}</p>
-                {#if vm.cpu_usage != null}<p class="text-xs text-accent mt-0.5 tnum">
-                    {vm.cpu_usage.toFixed(1)}% used
-                  </p>{/if}
-              </div>
-              <div class="border border-border rounded-md p-3 bg-background">
-                <p class="text-2xl font-semibold tnum">{vm.ram_mb}</p>
-                <p class="text-xs text-muted-foreground mt-0.5">{t('vmDetail.ramLabel')}</p>
-                {#if vm.ram_used_mb != null}<p class="text-xs text-accent mt-0.5 tnum">
-                    {vm.ram_used_mb} MB used
-                  </p>{/if}
-              </div>
-              <div class="border border-border rounded-md p-3 bg-background">
-                <p class="text-lg font-semibold tnum">{formatUptime(vm.uptime_sec)}</p>
-                <p class="text-xs text-muted-foreground mt-0.5">{t('vmDetail.uptime')}</p>
-              </div>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-sm">
-              <div class="flex gap-2">
-                <span class="text-muted-foreground shrink-0">{t('vmDetail.typeLabel')}</span>
-                <span
-                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] uppercase tracking-wider font-medium {isContainerVm
-                    ? 'border-warning/30 bg-warning/10 text-warning'
-                    : 'border-accent/30 bg-accent/10 text-accent'}"
-                >
-                  {isContainerVm ? 'Incus' : 'KVM'}
-                </span>
-              </div>
-              {#if vm.os_type}
-                <div class="flex gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.os')}</span><span
-                    class="truncate">{vm.os_type}{vm.os_version ? ' ' + vm.os_version : ''}</span
-                  >
-                </div>
-              {/if}
-              {#if !isContainerVm}
-                <div class="flex gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.chipset')}</span><span
-                    >{vm.chipset}</span
-                  >
-                </div>
-                <div class="flex gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.secureBoot')}</span
-                  ><span>{vm.secure_boot ? t('common.yes') : t('common.no')}</span>
-                </div>
-                <div class="flex gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.tpm')}</span><span
-                    >{vm.tpm_enabled ? t('common.yes') : t('common.no')}</span
-                  >
-                </div>
-                <div class="flex gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.bios')}</span><span
-                    class="capitalize">{vm.firmware || '?'}</span
-                  >
-                </div>
-                <div class="flex gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.cpuMode')}</span><span
-                    >{vm.cpu_mode || 'host-passthrough'}</span
-                  >
-                </div>
-                <div class="flex gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.video')}</span><span
-                    >{vm.video_model || 'virtio'}</span
-                  >
-                </div>
-                <div class="flex items-center gap-2">
-                  <span class="text-muted-foreground shrink-0">{t('vmDetail.boot')}</span>
-                  <select
-                    bind:value={bootDevice}
-                    onchange={() =>
-                      api
-                        .setBootDevice(vmId, bootDevice)
-                        .then(() => load())
-                        .catch((e) => toast.error(e.message))}
-                    class="input !py-1 !text-xs w-auto"
-                  >
-                    <option value="hd">{t('vmDetail.hardDisk')}</option>
-                    <option value="cdrom">{t('vmDetail.cdrom')}</option>
-                    <option value="network">{t('vmDetail.network')}</option>
-                  </select>
-                </div>
-              {/if}
-            </div>
-            {#if !isContainerVm && cdromDisk && auth.canMutate()}
-              <!-- Quick ISO row: shows what is in the drive and offers
-                   the same Change ISO dialog used on the disks tab,
-                   plus a one-click eject. -->
-              <div
-                class="mt-3 pt-3 border-t border-border flex items-center justify-between gap-3 flex-wrap"
-              >
-                <div class="flex items-center gap-2 min-w-0">
-                  <span class="text-muted-foreground shrink-0 text-sm"
-                    >{t('vmDetail.iso')}</span
-                  >
-                  <span
-                    class="text-sm truncate {cdromDisk.source
-                      ? ''
-                      : 'text-muted-foreground italic'}"
-                    title={cdromDisk.source || ''}
-                  >
-                    {cdromDisk.source ? diskLabel(cdromDisk) : t('vmDetail.noIsoAttached')}
-                  </span>
-                </div>
-                <div class="flex items-center gap-1 shrink-0">
-                  <button
-                    onclick={() => {
-                      cISOTarget = cdromDisk.target;
-                      cISOSource = cdromDisk.source || '';
-                      showChangeISO = true;
-                    }}
-                    class="text-xs text-accent hover:text-accent-hover px-2 py-1 rounded hover:bg-muted"
-                    >{t('vmDetail.changeIso')}</button
-                  >
-                  {#if cdromDisk.source}
-                    <button
-                      onclick={() => ejectISO(cdromDisk.target)}
-                      disabled={actionLoading === 'ejectiso'}
-                      class="text-xs text-muted-foreground hover:text-destructive px-2 py-1 rounded hover:bg-destructive/10 disabled:opacity-50 disabled:cursor-not-allowed"
-                      >{t('vmDetail.eject')}</button
-                    >
-                  {/if}
-                </div>
-              </div>
-            {/if}
-          </BlockCard>
-        {/snippet}
-
-        <!-- Hardware & Settings: read-only inventory. Editing is
-             consolidated into a single entry point (the "Editar
-             ajustes" button in this card's header) instead of a
-             separate "Editar" affordance per row/section, which used
-             to make ~15 buttons all opening the same dialog. The `tab`
-             param is unused visually now but kept so a future
-             "double-click a row to jump to its tab" shortcut can reuse
-             it without re-plumbing every call site. -->{#snippet sec_hardware()}
-          <VmHardwareCard
-            {vmId}
-            {vm}
-            {isContainerVm}
-            {vmNetworks}
-            bind:groupsList={eGroupsList}
-            bind:actionLoading
-            request={hwEditRequest}
-            onLoad={load}
-          />
-        {/snippet}
-
-        {#snippet sec_metrics()}
-          <BlockCard bid="metrics" title={t('vmDetail.metrics')}>
-            <div class="flex items-center justify-between mb-3">
-              <span class="text-xs text-muted-foreground tnum"
-                >{t('vmDetail.updatedAt', {
-                  time: metrics?.sampled_at
-                    ? new Date(metrics.sampled_at * 1000).toLocaleTimeString()
-                    : '—',
-                })}</span
-              >
-            </div>
-            {#if vm?.state !== 'running'}
-              <p class="text-sm text-muted-foreground">
-                {t('vmDetail.metricsOff')}
-              </p>
-            {:else if !metrics || (cpuPoints.length === 0 && ramPoints.length === 0)}
-              <p class="text-sm text-muted-foreground">{t('vmDetail.collectingSamples')}</p>
-            {:else}
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <div class="flex items-baseline justify-between mb-1.5">
-                    <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
-                      >{t('vms.cpu')}</span
-                    >
-                    <span class="text-sm tnum"
-                      >{cpuPoints.length
-                        ? cpuPoints[cpuPoints.length - 1].v.toFixed(1)
-                        : '0.0'}%</span
-                    >
-                  </div>
-                  <Chart points={cpuPoints} yMax={100} height={70} />
-                </div>
-                <div>
-                  <div class="flex items-baseline justify-between mb-1.5">
-                    <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
-                      >{t('common.ram')}</span
-                    >
-                    <span class="text-sm tnum"
-                      >{ramPoints.length
-                        ? ramPoints[ramPoints.length - 1].v.toFixed(1)
-                        : '0.0'}%</span
-                    >
-                  </div>
-                  <Chart points={ramPoints} yMax={100} height={70} />
-                </div>
-                <div>
-                  <div class="flex items-baseline justify-between mb-1.5">
-                    <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
-                      >{t('vmDetail.diskRead')}</span
-                    >
-                    <span class="text-sm tnum"
-                      >{diskRPoints.length
-                        ? formatRate(diskRPoints[diskRPoints.length - 1].v)
-                        : '0 B/s'}</span
-                    >
-                  </div>
-                  <Chart points={diskRPoints} height={70} color="var(--success)" />
-                </div>
-                <div>
-                  <div class="flex items-baseline justify-between mb-1.5">
-                    <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
-                      >{t('vmDetail.diskWrite')}</span
-                    >
-                    <span class="text-sm tnum"
-                      >{diskWPoints.length
-                        ? formatRate(diskWPoints[diskWPoints.length - 1].v)
-                        : '0 B/s'}</span
-                    >
-                  </div>
-                  <Chart points={diskWPoints} height={70} color="var(--warning)" />
-                </div>
-                <div>
-                  <div class="flex items-baseline justify-between mb-1.5">
-                    <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
-                      >{t('vmDetail.netRx')}</span
-                    >
-                    <span class="text-sm tnum"
-                      >{netRxPoints.length
-                        ? formatRate(netRxPoints[netRxPoints.length - 1].v)
-                        : '0 B/s'}</span
-                    >
-                  </div>
-                  <Chart points={netRxPoints} height={70} color="var(--info, var(--accent))" />
-                </div>
-                <div>
-                  <div class="flex items-baseline justify-between mb-1.5">
-                    <span class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
-                      >{t('vmDetail.netTx')}</span
-                    >
-                    <span class="text-sm tnum"
-                      >{netTxPoints.length
-                        ? formatRate(netTxPoints[netTxPoints.length - 1].v)
-                        : '0 B/s'}</span
-                    >
-                  </div>
-                  <Chart points={netTxPoints} height={70} color="var(--info, var(--accent))" />
-                </div>
-              </div>
-            {/if}
-          </BlockCard>
-        {/snippet}
-
-        {#snippet sec_cloudinit()}
-          <VmCloudInitCard
-            {vmId}
-            {vm}
-            {isContainerVm}
-            {vmMeta}
-            active={activeSection}
-            bind:actionLoading
-            onLoad={load}
-            onToggleEjectIso={toggleEjectIsoOnShutdown}
-          />
-        {/snippet}
-
-        {#snippet sec_disks()}
-          <VmDisksCard
-            {vmId}
-            {vm}
-            {isContainerVm}
-            {pools}
-            {isos}
-            bind:actionLoading
-            {requireShutoff}
-            onLoad={load}
-            onSetISO={(disk) => {
-              cISOTarget = disk.target;
-              cISOSource = disk.source || '';
-              showChangeISO = true;
-            }}
-            onRemove={(disk) => {
-              if (!isContainerVm && vm.disks.length <= 1 && disk.device !== 'cdrom') {
-                if (!requireShutoff(t('vmDetail.removing'))) return;
-              }
-              removeDisk(disk.target);
-            }}
-          />
-        {/snippet}
-
-        {#snippet sec_shared_folders()}
-          <VmSharedFoldersCard {vmId} {vm} {isContainerVm} bind:actionLoading onLoad={load} />
-        {/snippet}
-
-        {#snippet sec_net()}
-          <VmNetCard
-            {vmId}
-            {vm}
-            {isContainerVm}
-            hostNetworks={networks}
-            netOptions={vmNetworks}
-            {hostBridges}
-            bind:actionLoading
-            canMutate={auth.canMutate()}
-            onModelChange={changeNetModel}
-            onToggleLink={toggleLinkState}
-            onRemove={removeNet}
-            onLoad={load}
-            onChangeNetwork={changeNetNetwork}
-          />
-        {/snippet}
-
-        {#snippet sec_usb()}
-          <VmUsbCard {vmId} {vm} bind:actionLoading onLoad={load} />
-        {/snippet}
-
-        {#snippet sec_pci()}
-          <VmPciCard {vmId} {vm} bind:actionLoading onLoad={load} />
-        {/snippet}
-
-        {#snippet sec_guest()}
-          <VmGuestCard
-            {vmId}
-            {vm}
-            active={activeSection}
-            bind:actionLoading
-            isDeleting={() => deleting}
-          />
-        {/snippet}
-
-        {#snippet snapRetention()}
-          <div class="pt-3 border-t border-border/50 space-y-2">
-            <label for="sched-snap-max" class="text-xs text-muted-foreground block">
-              {t('vmDetail.snapMaxKeep')}
-            </label>
-            <div class="flex flex-wrap items-center gap-2">
-              <select
-                value={schedSnapMax}
-                onchange={(e) => (schedSnapMax = Number(e.target.value) || 3)}
-                class="input !h-8 text-xs w-auto"
-              >
-                <option value={1}>1</option>
-                <option value={3}>3</option>
-                <option value={5}>5</option>
-                <option value={7}>7</option>
-                <option value={14}>14</option>
-                <option value={30}>30</option>
-              </select>
-              <span class="text-xs text-muted-foreground">·</span>
-              <Input
-                id="sched-snap-max"
-                type="number"
-                min="1"
-                max="999"
-                bind:value={schedSnapMax}
-                placeholder={t('vmDetail.retentionCustom')}
-                class="!h-8 w-24 tnum text-xs"
-              />
-              <span class="text-xs text-muted-foreground">
-                {t('vmDetail.retentionCount', { n: schedSnapMax }) ||
-                  `${schedSnapMax} instantáneas`}
-              </span>
-            </div>
-          </div>
-        {/snippet}
-
-        {#snippet sec_snaps()}
-          <VmSnapshotsCard
-            {vmId}
-            {snapshots}
-            bind:actionLoading
-            bind:schedSnap
-            bind:schedSnapMax
-            {schedSaving}
-            onCreate={createSnapshot}
-            onRevert={revertSnapshot}
-            onDelete={deleteSnapshot}
-            onSaveSchedule={saveSchedule}
-            retention={snapRetention}
-          />
-        {/snippet}
-
-        {#snippet sec_firewall()}
-          <VmFirewallCard {vmId} bind:fwRules bind:fwForwards />
-        {/snippet}
-
-        {#snippet sec_schedule()}
-          <VmScheduleCard
-            bind:schedStart
-            bind:schedStop
-            bind:schedSnap
-            {schedSaving}
-            onSaveSchedule={saveSchedule}
-            retention={snapRetention}
-          />
-        {/snippet}
-
-        {#snippet sec_history()}
-          <VmHistoryCard {vmId} {vm} active={activeSection} isDeleting={() => deleting} />
-        {/snippet}
-
-        {#snippet sec_alerts()}
-          <VmAlertsCard {vmId} isDeleting={() => deleting} />
-        {/snippet}
-
-        {#snippet sec_serial()}
-          <div id="vm-serial-block">
-            <BlockCard
-              bid="serial"
-              title={isContainerVm ? 'Terminal Shell (xterm)' : t('vmDetail.serialConsoleTitle')}
-            >
-              <TerminalPanel mode="vm" {vmId} />
-            </BlockCard>
-          </div>
-        {/snippet}
-
         <Tabs tabs={sectionTabs} bind:active={activeSection} class="mb-1" />
 
         <!-- Each panel stays mounted (CSS-hidden, not {#if}-removed) so
              switching tabs never tears down the serial WebSocket or a
              VNC connection living inside one of these cards. -->
-        <div class="space-y-5 {activeSection === 'overview' ? '' : 'hidden'}">
-          {@render sec_overview()}
-          {@render sec_metrics()}
-          {@render sec_firewall()}
-          {@render sec_schedule()}
-        </div>
-        <div class="space-y-5 {activeSection === 'terminal' ? '' : 'hidden'}">
-          {@render sec_serial()}
-        </div>
-        <div class={activeSection === 'hardware' ? '' : 'hidden'}>
-          {@render sec_hardware()}
+        <div
+          id="tab-panel-overview"
+          role="tabpanel"
+          aria-labelledby="tab-overview"
+          class="space-y-5 {activeSection === 'overview' ? '' : 'hidden'}"
+        >
+          <VmOverviewCard
+            {vm}
+            {vmId}
+            {isContainerVm}
+            bind:bootDevice
+            openEditTab={(tab) => {
+              activeSection = 'hardware';
+              hardwareTabRef?.openEditTab(tab);
+            }}
+            {load}
+          />
+          <VmMetricsTab
+            {vm}
+            unsupported={remoteVm || metricsUnsupported}
+            node={registryNode}
+            {metrics}
+            {cpuPoints}
+            {ramPoints}
+            {diskRPoints}
+            {diskWPoints}
+            {netRxPoints}
+            {netTxPoints}
+          />
+          <VmFirewallTab
+            {vmId}
+            bind:fwRules
+            bind:fwForwards
+            unsupported={fwUnsupported}
+            node={registryNode}
+            nodeName={vm?.node}
+          />
+          <VmScheduleTab
+            {vmId}
+            unsupported={schedUnsupported}
+            node={registryNode}
+            nodeName={vm?.node}
+            bind:schedStart
+            bind:schedStop
+            bind:schedSnap
+            bind:schedSnapMax
+            bind:schedSaving
+            {saveSchedule}
+          />
         </div>
         {#if !isContainerVm}
-          <div class={activeSection === 'cloudinit' ? '' : 'hidden'}>
-            {@render sec_cloudinit()}
+          <div
+            id="tab-panel-console"
+            role="tabpanel"
+            aria-labelledby="tab-console"
+            class="space-y-4 {activeSection === 'console' ? '' : 'hidden'}"
+          >
+            <VmConsoleTab
+              {vmId}
+              {vm}
+              {isContainerVm}
+              node={remoteVm ? vmNode : ''}
+              {hv}
+              onStart={() => doActionRun('startVM')}
+            />
           </div>
         {/if}
-        <div class={activeSection === 'disks' ? '' : 'hidden'}>
-          {@render sec_disks()}
-          {#if auth.isAdmin() && !isContainerVm}
-            {@render sec_shared_folders()}
-          {/if}
+        <div
+          id="tab-panel-terminal"
+          role="tabpanel"
+          aria-labelledby="tab-terminal"
+          class="space-y-5 {activeSection === 'terminal' ? '' : 'hidden'}"
+        >
+          <div id="vm-serial-block">
+            <BlockCard
+              bid="serial"
+              title={isContainerVm ? 'Terminal Shell (xterm)' : t('vmDetail.serialConsoleTitle')}
+            >
+              {#if serialWanted}
+                <TerminalPanel mode="vm" {vmId} node={remoteVm ? vmNode : ''} hv={vmHvSel} />
+              {:else}
+                <p class="text-sm text-muted-foreground" data-testid="serial-vm-off">
+                  {t('vmDetail.serialStartHint')}
+                </p>
+              {/if}
+            </BlockCard>
+          </div>
         </div>
-        <div class={activeSection === 'net' ? '' : 'hidden'}>
-          {@render sec_net()}
-          {#if auth.isAdmin()}
-            {@render sec_usb()}
-            {#if !isContainerVm}
-              {@render sec_pci()}
+        <div
+          id="tab-panel-hardware"
+          role="tabpanel"
+          aria-labelledby="tab-hardware"
+          class={activeSection === 'hardware' ? '' : 'hidden'}
+        >
+          <VmHardwareTab
+            bind:this={hardwareTabRef}
+            {vm}
+            {vmId}
+            {isContainerVm}
+            {vmNetworks}
+            groupsList={eGroupsList}
+            {load}
+          />
+        </div>
+        {#if !isContainerVm}
+          <div
+            id="tab-panel-cloudinit"
+            role="tabpanel"
+            aria-labelledby="tab-cloudinit"
+            class={activeSection === 'cloudinit' ? '' : 'hidden'}
+          >
+            {#if tabBlocked('cloudinit')}
+              <RemoteUnsupportedNotice node={registryNode} nodeName={vm?.node} />
+            {:else}
+              <VmCloudInitTab {vmId} {vm} {isContainerVm} />
             {/if}
+          </div>
+        {/if}
+        <div
+          id="tab-panel-disks"
+          role="tabpanel"
+          aria-labelledby="tab-disks"
+          class={activeSection === 'disks' ? '' : 'hidden'}
+        >
+          <VmDisksCard
+            {vm}
+            {pools}
+            {isContainerVm}
+            {requireShutoff}
+            {removeDisk}
+            onAddDisk={() => {
+              aDiskDevice = 'disk';
+              aDiskBus = isContainerVm ? 'incus' : 'virtio';
+              aDiskSize = 10;
+              aDiskPool =
+                vmDiskPools(pools)[0]?.name || (isContainerVm ? 'default' : 'webkvm-disks');
+              aDiskExistingVol = '';
+              aDiskVolumes = [];
+              aDiskWWN = '';
+              aDiskSerial = '';
+              aDiskAlias = '';
+              showAddDisk = true;
+            }}
+            onChangeIso={(disk) => {
+              cISOTarget = disk.target;
+              cISOSource = disk.source || '';
+              showChangeISO = true;
+            }}
+            onResizeDisk={(disk) => {
+              resizeDiskTarget = disk.target;
+              resizeDiskSize = disk.size_gb || 10;
+              resizeDiskCurrent = disk.size_gb || 0;
+              showResizeDisk = true;
+            }}
+            onChangeBus={(disk) => {
+              changeBusTarget = disk.target;
+              changeBusCurrent = disk.bus || '';
+              changeBusNew = disk.bus || 'virtio';
+              showChangeBus = true;
+            }}
+          />
+          {#if auth.isAdmin() && !isContainerVm}
+            <VmSharedFoldersCard {vm} {vmId} {isContainerVm} {load} />
+          {/if}
+        </div>
+        <div
+          id="tab-panel-net"
+          role="tabpanel"
+          aria-labelledby="tab-net"
+          class={activeSection === 'net' ? '' : 'hidden'}
+        >
+          <VmNetCard
+            {vm}
+            {networks}
+            {vmNetworks}
+            {isContainerVm}
+            {actionLoading}
+            {toggleLinkState}
+            {removeNet}
+            bind:aNetNetwork
+            bind:aNetModel
+            bind:showAddNet
+          />
+          {#if auth.isAdmin() && !remoteVm}
+            <VmUsbCard {vm} {vmId} {load} />
+            <VmPciCard {vm} {vmId} {isContainerVm} {load} />
           {/if}
         </div>
         {#if !isContainerVm}
-          <div class={activeSection === 'guest' ? '' : 'hidden'}>
-            {@render sec_guest()}
+          <div
+            id="tab-panel-guest"
+            role="tabpanel"
+            aria-labelledby="tab-guest"
+            class={activeSection === 'guest' ? '' : 'hidden'}
+          >
+            <VmGuestTab
+              {vmId}
+              {vm}
+              node={registryNode}
+              infoUnsupported={remoteLoadUnsupported(vm, 'guest-info')}
+            />
           </div>
         {/if}
-        <div class={activeSection === 'snaps' ? '' : 'hidden'}>
-          {@render sec_snaps()}
+        <div
+          id="tab-panel-snaps"
+          role="tabpanel"
+          aria-labelledby="tab-snaps"
+          class={activeSection === 'snaps' ? '' : 'hidden'}
+        >
+          <VmSnapshotsTab
+            {vmId}
+            {snapshots}
+            vmState={vm?.state || ''}
+            bind:snapName
+            bind:snapDesc
+            bind:snapMemory
+            {actionLoading}
+            {createSnapshot}
+            {revertSnapshot}
+            {deleteSnapshot}
+            bind:schedSnap
+            bind:schedSnapMax
+            {schedSaving}
+            {saveSchedule}
+            scheduleUnsupported={schedUnsupported}
+            node={registryNode}
+            nodeName={vm?.node}
+          />
         </div>
-        <div class={activeSection === 'history' ? '' : 'hidden'}>
-          {@render sec_history()}
+        <div
+          id="tab-panel-history"
+          role="tabpanel"
+          aria-labelledby="tab-history"
+          class={activeSection === 'history' ? '' : 'hidden'}
+        >
+          {#if tabBlocked('history')}
+            <RemoteUnsupportedNotice node={registryNode} nodeName={vm?.node} />
+          {:else}
+            <VmHistoryTab {vmId} vmName={vm?.name} />
+          {/if}
         </div>
-        <div class={activeSection === 'alerts' ? '' : 'hidden'}>
-          {@render sec_alerts()}
+        <div
+          id="tab-panel-alerts"
+          role="tabpanel"
+          aria-labelledby="tab-alerts"
+          class={activeSection === 'alerts' ? '' : 'hidden'}
+        >
+          {#if tabBlocked('alerts')}
+            <RemoteUnsupportedNotice node={registryNode} nodeName={vm?.node} />
+          {:else}
+            <VmAlertsTab {vmId} />
+          {/if}
         </div>
       </div>
 
@@ -2093,7 +2161,7 @@
                   {:else if vm.state === 'shutoff'}
                     <Button
                       onclick={() => doAction('startVM')}
-                      disabled={busy}
+                      disabled={busy || vmLocked}
                       class="w-full {actionLoading === 'startVM' ? 'opacity-100!' : ''}"
                     >
                       {#if actionLoading === 'startVM'}<Spinner
@@ -2105,7 +2173,7 @@
                     <Button
                       variant="outline"
                       onclick={() => doAction('shutdownVM')}
-                      disabled={busy}
+                      disabled={busy || vmLocked}
                       class="w-full {actionLoading === 'shutdownVM' ? 'opacity-100!' : ''}"
                     >
                       {#if actionLoading === 'shutdownVM'}<Spinner
@@ -2116,7 +2184,7 @@
                     <Button
                       variant="destructive"
                       onclick={() => doAction('forceOffVM')}
-                      disabled={busy}
+                      disabled={busy || vmLocked}
                       class="w-full {actionLoading === 'forceOffVM' ? 'opacity-100!' : ''}"
                     >
                       {#if actionLoading === 'forceOffVM'}<Spinner
@@ -2127,7 +2195,7 @@
                     <Button
                       variant="destructive"
                       onclick={() => doAction('forceRebootVM')}
-                      disabled={busy}
+                      disabled={busy || vmLocked}
                       class="w-full {actionLoading === 'forceRebootVM' ? 'opacity-100!' : ''}"
                     >
                       {#if actionLoading === 'forceRebootVM'}<Spinner
@@ -2138,7 +2206,7 @@
                     <Button
                       variant="outline"
                       onclick={() => doAction('suspendVM')}
-                      disabled={busy}
+                      disabled={busy || vmLocked}
                       class="w-full {actionLoading === 'suspendVM' ? 'opacity-100!' : ''}"
                     >
                       {#if actionLoading === 'suspendVM'}<Spinner
@@ -2149,13 +2217,24 @@
                   {:else if vm.state === 'paused'}
                     <Button
                       onclick={() => doAction('resumeVM')}
-                      disabled={busy}
+                      disabled={busy || vmLocked}
                       class="w-full {actionLoading === 'resumeVM' ? 'opacity-100!' : ''}"
                     >
                       {#if actionLoading === 'resumeVM'}<Spinner
                           size="sm"
                           color="text-white"
                         />{:else}<PlayCircle class="w-4 h-4 mr-1.5" />{t('vmDetail.resume')}{/if}
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      onclick={() => doAction('forceOffVM')}
+                      disabled={busy || vmLocked}
+                      class="w-full {actionLoading === 'forceOffVM' ? 'opacity-100!' : ''}"
+                    >
+                      {#if actionLoading === 'forceOffVM'}<Spinner
+                          size="sm"
+                          color="text-white"
+                        />{:else}<PowerIcon class="w-4 h-4 mr-1.5" />{t('vmDetail.forceOff')}{/if}
                     </Button>
                   {/if}
                 </div>
@@ -2177,7 +2256,7 @@
             {:else}
               {#if (vm.graphics_type || 'both') === 'both'}
                 <div class="grid grid-cols-2 gap-2">
-                  <Button onclick={() => openConsole('vnc')} class="w-full text-xs">
+                  <Button onclick={() => (activeSection = 'console')} class="w-full text-xs">
                     <Terminal class="w-3.5 h-3.5 mr-1" />
                     noVNC
                   </Button>
@@ -2197,12 +2276,12 @@
                   class="w-full text-xs"
                 >
                   <Terminal class="w-3.5 h-3.5 mr-1" />
-                  Consola SPICE
+                  {t('terminal.consoleSpiceBtn')}
                 </Button>
               {:else if vm.graphics_type === 'vnc'}
-                <Button onclick={() => openConsole('vnc')} class="w-full text-xs">
+                <Button onclick={() => (activeSection = 'console')} class="w-full text-xs">
                   <Terminal class="w-3.5 h-3.5 mr-1" />
-                  Consola noVNC
+                  {t('terminal.consoleNovncBtn')}
                 </Button>
               {/if}
               {#if vm.serial_port !== false}
@@ -2216,6 +2295,17 @@
               <Button variant="outline" onclick={showAppCredentials} class="w-full">
                 <KeyRound class="w-4 h-4 mr-1.5" />
                 {t('vmDetail.appCredentials')}
+              </Button>
+            {/if}
+            {#if canMoveMember}
+              <Button
+                variant="outline"
+                class="w-full"
+                onclick={() => (showMoveMember = true)}
+                data-testid="move-member-button"
+              >
+                <Icon name="arrowRightLeft" size={16} />
+                {t('remote.move.button')}
               </Button>
             {/if}
             {#if auth.isAdmin() && !isContainerVm}
@@ -2233,11 +2323,11 @@
               <Button
                 variant="destructive"
                 onclick={() => doAction('deleteVM')}
-                disabled={busy}
+                disabled={busy || vmLocked}
                 class="w-full"
               >
                 <Trash2 class="w-4 h-4 mr-1.5" />
-                {t('vmDetail.deleteVM')}
+                {isContainerVm ? t('vmDetail.deleteContainer') : t('vmDetail.deleteVM')}
               </Button>
               {#if !isContainerVm}
                 <Button
@@ -2245,7 +2335,6 @@
                   onclick={() => {
                     cName = vm.name + '-clone';
                     cPool = vmDiskPools(pools)[0]?.name || 'webkvm-disks';
-                    cKeepMAC = false;
                     showClone = true;
                   }}
                   class="w-full"
@@ -2259,7 +2348,7 @@
                   class="w-full text-xs"
                 >
                   <CopyPlus class="w-4 h-4 mr-1.5" />
-                  Clonado por Lotes...
+                  {t('terminal.batchCloneBtn')}
                 </Button>
               {/if}
               {#if movePoolOptions.length > 0}
@@ -2336,8 +2425,12 @@
                 description={autostartSaving
                   ? t('vmDetail.notesSaving')
                   : vm.autostart
-                    ? t('vmDetail.autostartDescOn')
-                    : t('vmDetail.autostartDescOff')}
+                    ? isContainerVm
+                      ? t('vmDetail.autostartDescOnCt')
+                      : t('vmDetail.autostartDescOn')
+                    : isContainerVm
+                      ? t('vmDetail.autostartDescOffCt')
+                      : t('vmDetail.autostartDescOff')}
               />
             </div>
           </div>
@@ -2409,10 +2502,19 @@
   onConfirm={confirmState.onConfirm}
 />
 
+<MoveMemberDialog
+  bind:open={showMoveMember}
+  {vm}
+  members={incusMembers}
+  onMoved={() => load(true)}
+/>
+
 <DeleteVmDialog
   bind:open={showDeleteFlow}
   vmId={vm?.id}
   vmName={vm?.name}
+  node={vmNode}
+  hv={vmHvSel}
   {vmDisks}
   active={vm?.state === 'running' || vm?.state === 'paused'}
   isContainer={isContainerVm}
@@ -2420,6 +2522,263 @@
   {onDeleteFailed}
   onDeleted={onVmDeleted}
 />
+
+<!-- Add Disk Dialog -->
+<Dialog.Root bind:open={showAddDisk}>
+  <Dialog.Content class="sm:max-w-md">
+    <Dialog.Header>
+      <Dialog.Title
+        >{aDiskDevice === 'cdrom'
+          ? t('vmDetail.attachIso')
+          : aDiskDevice === 'existing'
+            ? t('vmDetail.attachExistingDisk')
+            : aDiskDevice === 'zvol'
+              ? t('vmDetail.attachZVol')
+              : t('vmDetail.addDisk')}</Dialog.Title
+      >
+    </Dialog.Header>
+    <div class="space-y-3">
+      <div>
+        <label for="adisk-type" class="block text-sm font-medium mb-1.5">{t('common.type')}</label>
+        <select
+          id="adisk-type"
+          bind:value={aDiskDevice}
+          onchange={() => {
+            aDiskBus = aDiskDevice === 'cdrom' ? 'scsi' : 'virtio';
+            if (aDiskDevice === 'existing') loadDiskVolumesForPool();
+            if (aDiskDevice === 'zvol') loadHostZVols();
+          }}
+          class="input"
+        >
+          <option value="disk">{t('vmDetail.diskType')}</option>
+          <option value="existing">{t('vmDetail.existingDisk')}</option>
+          {#if auth.isAdmin() && !isContainerVm}
+            <option value="zvol">{t('vmDetail.zvolType')}</option>
+          {/if}
+          <option value="cdrom">{t('vmDetail.cdromIso')}</option>
+        </select>
+      </div>
+      <div>
+        <label for="adisk-bus" class="block text-sm font-medium mb-1.5"
+          >{t('vmDetail.busLabel')}</label
+        >
+        <select id="adisk-bus" bind:value={aDiskBus} class="input">
+          {#if aDiskDevice === 'cdrom'}
+            <option value="scsi">{t('vmDetail.scsiRecommended')}</option>
+            <option value="sata">SATA</option>
+          {:else}
+            <option value="virtio">{t('vmDetail.virtioRecommended')}</option>
+            <option value="sata">SATA</option>
+            <option value="scsi">SCSI</option>
+            <!-- IDE has no controller at all on Q35 (every VM here
+                 unless created with the legacy i440fx chipset) —
+                 offering it there just guarantees a failed attach. -->
+            {#if vm?.chipset === 'i440fx'}
+              <option value="ide">IDE</option>
+            {/if}
+          {/if}
+        </select>
+      </div>
+      {#if aDiskDevice === 'disk' || aDiskDevice === 'existing'}
+        <div>
+          <label for="adisk-pool" class="block text-sm font-medium mb-1.5"
+            >{t('vmDetail.storagePool')}</label
+          >
+          <select
+            id="adisk-pool"
+            bind:value={aDiskPool}
+            onchange={() => {
+              if (aDiskDevice === 'existing') loadDiskVolumesForPool();
+            }}
+            class="input"
+          >
+            {#each vmDiskPools(pools) as p (p.name)}<option value={p.name}>{p.name}</option>{/each}
+          </select>
+        </div>
+      {/if}
+      {#if aDiskDevice === 'disk'}
+        <div>
+          <label for="adisk-size" class="block text-sm font-medium mb-1.5"
+            >{t('vmDetail.sizeGb')}</label
+          >
+          <Input id="adisk-size" type="number" min="1" bind:value={aDiskSize} class="tnum" />
+        </div>
+        <div>
+          <label for="adisk-fmt" class="block text-sm font-medium mb-1.5"
+            >{t('vmDetail.format')}</label
+          >
+          <select id="adisk-fmt" bind:value={aDiskFormat} class="input">
+            <option value="qcow2">qcow2</option>
+            <option value="raw">raw</option>
+          </select>
+        </div>
+      {:else if aDiskDevice === 'existing'}
+        <div>
+          <label for="adisk-existing" class="block text-sm font-medium mb-1.5"
+            >{t('vmDetail.existingDisk')}</label
+          >
+          <select
+            id="adisk-existing"
+            bind:value={aDiskExistingVol}
+            onchange={probeExistingDisk}
+            class="input"
+          >
+            <option value="">{t('vmDetail.empty')}</option>
+            {#each aDiskVolumes.filter((v) => !v.is_snapshot) as v (v.id || v.name)}
+              <option value={v.path}>{v.name} ({bytesToStr(v.capacity)})</option>
+            {/each}
+          </select>
+        </div>
+        {#if aDiskProbing}
+          <p class="text-xs text-muted-foreground">{t('vmDetail.diskProbing')}</p>
+        {:else if aDiskProbe?.has_data}
+          <div class="rounded-lg border border-warning/40 bg-warning/5 p-2.5 space-y-2">
+            <p class="text-[11px] text-warning flex items-start gap-1.5">
+              <Icon name="alertTriangle" size={12} class="mt-0.5 shrink-0" />
+              <span>{t('vmDetail.diskHasDataDetail', { format: aDiskProbe.format })}</span>
+            </p>
+            <label class="flex items-center gap-2 text-xs cursor-pointer">
+              <Checkbox bind:checked={aDiskForce} />
+              <span>{t('vmDetail.diskForceAttach')}</span>
+            </label>
+          </div>
+        {/if}
+      {:else if aDiskDevice === 'zvol'}
+        <div>
+          <label for="adisk-zvol" class="block text-sm font-medium mb-1.5"
+            >{t('vmDetail.zvolLabel')}</label
+          >
+          {#if aDiskZVolCustom}
+            <div class="space-y-2">
+              <Input
+                id="adisk-zvol-input"
+                type="text"
+                placeholder={t('vmDetail.zvolPlaceholder')}
+                bind:value={aDiskZVol}
+                onblur={probeZVolDisk}
+              />
+              <button
+                type="button"
+                class="text-xs text-accent hover:underline"
+                onclick={() => {
+                  aDiskZVolCustom = false;
+                  aDiskZVol = '';
+                  aDiskProbe = null;
+                }}
+              >
+                ← {t('vmDetail.zvolSelectPlaceholder')}
+              </button>
+            </div>
+          {:else}
+            <select
+              id="adisk-zvol"
+              bind:value={aDiskZVol}
+              disabled={aDiskZVolsLoading}
+              onchange={(e) => {
+                if (e.target.value === '__custom__') {
+                  aDiskZVolCustom = true;
+                  aDiskZVol = '';
+                  aDiskProbe = null;
+                } else {
+                  probeZVolDisk();
+                }
+              }}
+              class="input"
+            >
+              <option value="">{t('vmDetail.zvolSelectPlaceholder')}</option>
+              {#each aDiskZVols as z (z.name)}
+                <option value={z.name} disabled={!!z.used_by && z.used_by.vm_id !== vmId}>
+                  {z.name} ({bytesToStr(z.volsize)})
+                  {#if z.used_by}
+                    - {t('vmDetail.zvolInUseWarning', {
+                      vm: z.used_by.vm_name,
+                      target: z.used_by.target,
+                    })}
+                  {/if}
+                </option>
+              {/each}
+              <option value="__custom__">+ {t('vmDetail.zvolCustomOption')}</option>
+            </select>
+          {/if}
+          <p class="text-[11px] text-muted-foreground mt-1">{t('vmDetail.zvolHint')}</p>
+        </div>
+        {#if aDiskProbing}
+          <p class="text-xs text-muted-foreground">{t('vmDetail.diskProbing')}</p>
+        {:else if aDiskProbe?.has_data}
+          <div class="rounded-lg border border-warning/40 bg-warning/5 p-2.5 space-y-2">
+            <p class="text-[11px] text-warning flex items-start gap-1.5">
+              <Icon name="alertTriangle" size={12} class="mt-0.5 shrink-0" />
+              <span>{t('vmDetail.diskHasDataDetail', { format: aDiskProbe.format })}</span>
+            </p>
+            <label class="flex items-center gap-2 text-xs cursor-pointer">
+              <Checkbox bind:checked={aDiskForce} />
+              <span>{t('vmDetail.diskForceAttach')}</span>
+            </label>
+          </div>
+        {/if}
+      {:else}
+        <div>
+          <label for="adisk-iso" class="block text-sm font-medium mb-1.5">{t('vmDetail.iso')}</label
+          >
+          <select id="adisk-iso" bind:value={aDiskISO} class="input">
+            <option value="">{t('vmDetail.empty')}</option>
+            {#each isos as iso (iso.path || iso.name)}<option value={iso.path}>{iso.name}</option
+              >{/each}
+          </select>
+        </div>
+      {/if}
+      {#if aDiskDevice === 'disk' || aDiskDevice === 'existing' || aDiskDevice === 'zvol'}
+        <div class="border-t border-border pt-3 space-y-3">
+          <div>
+            <label for="adisk-serial" class="block text-xs font-medium mb-1"
+              >{t('vmDetail.diskSerialLabel')}</label
+            >
+            <Input
+              id="adisk-serial"
+              type="text"
+              placeholder={t('vmDetail.diskSerialPlaceholder')}
+              bind:value={aDiskSerial}
+            />
+          </div>
+          <div>
+            <label for="adisk-wwn" class="block text-xs font-medium mb-1"
+              >{t('vmDetail.diskWwnLabel')}</label
+            >
+            <Input
+              id="adisk-wwn"
+              type="text"
+              placeholder={t('vmDetail.diskWwnPlaceholder')}
+              bind:value={aDiskWWN}
+            />
+          </div>
+          <div>
+            <label for="adisk-alias" class="block text-xs font-medium mb-1"
+              >{t('vmDetail.diskAliasLabel')}</label
+            >
+            <Input
+              id="adisk-alias"
+              type="text"
+              placeholder={t('vmDetail.diskAliasPlaceholder')}
+              bind:value={aDiskAlias}
+            />
+          </div>
+        </div>
+      {/if}
+    </div>
+    <Dialog.Footer class="gap-2">
+      <Button
+        variant="outline"
+        onclick={() => (showAddDisk = false)}
+        disabled={actionLoading === 'adddisk'}>{t('common.cancel')}</Button
+      >
+      <Button onclick={addDisk} disabled={actionLoading === 'adddisk'}>
+        {#if actionLoading === 'adddisk'}<Spinner size="sm" color="text-white" />{:else}{t(
+            'common.add'
+          )}{/if}
+      </Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>
 
 <!-- Change ISO Dialog -->
 <Dialog.Root bind:open={showChangeISO}>
@@ -2444,6 +2803,187 @@
       <Button onclick={changeISO} disabled={actionLoading === 'changeiso'}>
         {#if actionLoading === 'changeiso'}<Spinner size="sm" color="text-white" />{:else}{t(
             'vmDetail.changeIso'
+          )}{/if}
+      </Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>
+
+<!-- Resize Disk Dialog -->
+<Dialog.Root bind:open={showResizeDisk}>
+  <Dialog.Content class="sm:max-w-md">
+    <Dialog.Header>
+      <Dialog.Title>{t('vmDetail.resizeDiskTitle', { target: resizeDiskTarget })}</Dialog.Title>
+      <Dialog.Description
+        >{t('vmDetail.resizeDiskDesc', { current: resizeDiskCurrent })}</Dialog.Description
+      >
+      {#if vm && vm.state !== 'shutoff'}
+        <p class="text-xs text-muted-foreground mt-1">{t('vmDetail.resizeDiskLiveNotice')}</p>
+      {/if}
+    </Dialog.Header>
+    <div>
+      <label for="rdisk-size" class="block text-sm font-medium mb-1.5"
+        >{t('vmDetail.newSizeGb')}</label
+      >
+      <Input
+        id="rdisk-size"
+        type="number"
+        min={resizeDiskCurrent}
+        bind:value={resizeDiskSize}
+        class="tnum"
+      />
+    </div>
+    <Dialog.Footer class="gap-2">
+      <Button
+        variant="outline"
+        onclick={() => (showResizeDisk = false)}
+        disabled={actionLoading === 'resizedisk'}>{t('common.cancel')}</Button
+      >
+      <Button onclick={resizeDisk} disabled={actionLoading === 'resizedisk' || !resizeDiskSize}>
+        {#if actionLoading === 'resizedisk'}<Spinner size="sm" color="text-white" />{:else}{t(
+            'vmDetail.resize'
+          )}{/if}
+      </Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>
+
+<!-- Change Disk Bus Dialog -->
+<Dialog.Root bind:open={showChangeBus}>
+  <Dialog.Content class="sm:max-w-md">
+    <Dialog.Header>
+      <Dialog.Title>{t('vmDetail.changeBusTitle', { target: changeBusTarget })}</Dialog.Title>
+      <Dialog.Description
+        >{t('vmDetail.changeBusDesc', { current: changeBusCurrent })}</Dialog.Description
+      >
+    </Dialog.Header>
+    <div>
+      <label for="cbus-new" class="block text-sm font-medium mb-1.5">{t('vmDetail.busLabel')}</label
+      >
+      <select id="cbus-new" bind:value={changeBusNew} class="input">
+        <option value="virtio">{t('vmDetail.virtioRecommended')}</option>
+        <option value="sata">SATA</option>
+        <option value="scsi">SCSI</option>
+        <!-- IDE has no controller at all on Q35 (every VM here unless
+             created with the legacy i440fx chipset) — offering it
+             there just guarantees a failed attach. -->
+        {#if vm?.chipset === 'i440fx'}
+          <option value="ide">IDE</option>
+        {/if}
+      </select>
+    </div>
+    <Dialog.Footer class="gap-2">
+      <Button
+        variant="outline"
+        onclick={() => (showChangeBus = false)}
+        disabled={actionLoading === 'changebus'}>{t('common.cancel')}</Button
+      >
+      <Button
+        onclick={changeDiskBus}
+        disabled={actionLoading === 'changebus' || changeBusNew === changeBusCurrent}
+      >
+        {#if actionLoading === 'changebus'}<Spinner size="sm" color="text-white" />{:else}{t(
+            'vmDetail.changeBus'
+          )}{/if}
+      </Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>
+
+<!-- Add Net Dialog -->
+<Dialog.Root bind:open={showAddNet}>
+  <Dialog.Content class="sm:max-w-md">
+    <Dialog.Header>
+      <Dialog.Title>{t('vmDetail.addNetTitle')}</Dialog.Title>
+    </Dialog.Header>
+    <div class="space-y-3">
+      <div>
+        <label for="anet-net" class="block text-sm font-medium mb-1.5"
+          >{t('vmDetail.networkLabel')}</label
+        >
+        <select id="anet-net" bind:value={aNetNetwork} class="input">
+          {#each vmNetworks as net (net.name)}<option value={net.name}
+              >{networkOptionLabel(t, net)}</option
+            >{/each}
+        </select>
+        {#if remoteVm && vmNetworks.length === 0 && !nicAdvanced}
+          <p class="text-xs text-muted-foreground mt-1" data-testid="anet-no-networks">
+            {t('vmCreate.remoteNoNetworksEasy')}
+          </p>
+        {/if}
+      </div>
+      {#if remoteVm}
+        <div class="space-y-2">
+          <Button
+            variant="outline"
+            size="sm"
+            class="min-h-11"
+            aria-pressed={nicAdvanced}
+            data-testid="anet-advanced"
+            onclick={() => setNicAdvanced(!nicAdvanced)}
+          >
+            {t('vmDetail.nicAdvanced')}
+          </Button>
+          {#if nicAdvanced}
+            <label for="anet-bridge" class="block text-sm font-medium"
+              >{t('vmCreate.remoteBridgeLabel')}</label
+            >
+            <Input
+              id="anet-bridge"
+              data-testid="anet-bridge"
+              class="font-mono min-h-11"
+              maxlength={15}
+              placeholder="vmbr0"
+              autocomplete="off"
+              spellcheck={false}
+              bind:value={aNetCustom}
+            />
+            <p class="text-xs text-muted-foreground">{t('vmCreate.remoteBridgeHelper')}</p>
+            {#if aNetCustomError}
+              <p class="text-xs text-destructive" role="alert">{aNetCustomError}</p>
+            {/if}
+          {/if}
+        </div>
+      {/if}
+      {#if !isContainerVm}
+        <div>
+          <label for="anet-model" class="block text-sm font-medium mb-1.5"
+            >{t('vmDetail.model')}</label
+          >
+          <select id="anet-model" bind:value={aNetModel} class="input">
+            {#each networkModels as m (m)}
+              <option value={m.value} disabled={!supports('network', m.value)}>{m.label}</option>
+            {/each}
+          </select>
+        </div>
+      {/if}
+      <div>
+        <label for="anet-vlan" class="block text-sm font-medium mb-1.5"
+          >{t('vmDetail.vlanTag')}
+          <span class="text-xs text-muted-foreground font-normal">({t('common.optional')})</span
+          ></label
+        >
+        <Input
+          id="anet-vlan"
+          type="number"
+          min="1"
+          max="4094"
+          bind:value={aNetVlanTag}
+          placeholder="e.g. 10, 20"
+          class="tnum"
+        />
+        <p class="text-xs text-muted-foreground mt-1">{t('vmDetail.vlanTagHelper')}</p>
+      </div>
+    </div>
+    <Dialog.Footer class="gap-2">
+      <Button
+        variant="outline"
+        onclick={() => (showAddNet = false)}
+        disabled={actionLoading === 'addnet'}>{t('common.cancel')}</Button
+      >
+      <Button onclick={addNet} disabled={actionLoading === 'addnet' || !!aNetCustomError}>
+        {#if actionLoading === 'addnet'}<Spinner size="sm" color="text-white" />{:else}{t(
+            'common.add'
           )}{/if}
       </Button>
     </Dialog.Footer>
@@ -2488,17 +3028,6 @@
         <p class="text-xs text-muted-foreground">
           {cLinked ? t('vmDetail.linkedCloneHelperOn') : t('vmDetail.linkedCloneHelperOff')}
         </p>
-      </div>
-      <div class="rounded-lg border border-border p-3 space-y-2">
-        <label class="flex items-center gap-2 text-sm font-medium cursor-pointer select-none">
-          <input
-            type="checkbox"
-            bind:checked={cKeepMAC}
-            class="w-4 h-4 rounded border-border"
-          />
-          {t('vmDetail.keepMAC')}
-        </label>
-        <p class="text-xs text-muted-foreground">{t('vmDetail.keepMACHint')}</p>
       </div>
     </div>
     <Dialog.Footer class="gap-2">
@@ -2828,10 +3357,7 @@
               viewBox="0 0 24 24"
               ><path d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg
             >
-            <span
-              >El cambio de red o puente se aplica en caliente. La modificación de la dirección MAC
-              física requiere apagar la máquina.</span
-            >
+            <span>{t('vmDetail.networkHotChangeHint')}</span>
           </div>
         {/if}
         {#if !vm?.networks || vm.networks.length === 0}
@@ -2883,7 +3409,7 @@
                     />
                   </div>
                 </div>
-                {#if support && !support.supported}
+                {#if edit.vlan && support && !support.supported}
                   <p class="text-xs text-warning">
                     {t('vmDetail.vlanUnavailable', { reason: support.reason })}
                   </p>
@@ -2916,16 +3442,15 @@
           <textarea
             id="ident-notes"
             bind:value={eNotes}
-            onblur={() => saveNotesIfChanged()}
             rows="8"
             class="input !text-sm font-mono"
             placeholder={t('vmDetail.notesPlaceholder')}
           ></textarea>
-          <p class="text-xs text-muted-foreground mt-1 flex items-center gap-1.5">
+          <p role="status" class="text-xs text-muted-foreground mt-1 flex items-center gap-1.5">
             {#if notesStatus === 'saving'}
               <Spinner size="xs" />
               <span>{t('vmDetail.notesSaving')}</span>
-            {:else if notesStatus === 'saved'}
+            {:else if notesStatus === 'saved' && eNotes === eNotesOriginal}
               <svg
                 class="w-3 h-3 text-success"
                 fill="none"
@@ -2949,10 +3474,16 @@
                 /></svg
               >
               <span class="text-destructive">{notesError}</span>
-            {:else}
-              <span>{t('vmDetail.autoSaves')}</span>
             {/if}
           </p>
+        </div>
+        <div class="flex justify-end pt-2">
+          <Button
+            onclick={saveNotesIfChanged}
+            disabled={eNotes === eNotesOriginal || notesStatus === 'saving'}
+          >
+            {t('common.save')}
+          </Button>
         </div>
       </div>
     {:else if identityTab === 'groups'}

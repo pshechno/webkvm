@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -23,19 +25,27 @@ import (
 	"webkvm/internal/compute"
 	"webkvm/internal/logging"
 	"webkvm/internal/safego"
+	"webkvm/internal/sysutil"
 )
 
 // SystemInfo returned by /api/system/status.
 type SystemInfo struct {
-	Backend     BackendInfo    `json:"backend"`
-	Libvirt     LibvirtInfo    `json:"libvirt"`
-	Host        HostInfo       `json:"host"`
-	BuildTime   string         `json:"build_time"`
-	UptimeSec   int64          `json:"uptime_sec"` // backend process uptime (unchanged meaning)
-	StartTime   string         `json:"start_time"`
-	Pools       []PoolDiskInfo `json:"pools"`
-	Latest      string         `json:"latest_version"`
-	UpdateAvail bool           `json:"update_available"`
+	Backend   BackendInfo    `json:"backend"`
+	Libvirt   LibvirtInfo    `json:"libvirt"`
+	Host      HostInfo       `json:"host"`
+	BuildTime string         `json:"build_time"`
+	UptimeSec int64          `json:"uptime_sec"` // backend process uptime (unchanged meaning)
+	StartTime string         `json:"start_time"`
+	Pools     []PoolDiskInfo `json:"pools"`
+	Latest    string         `json:"latest_version"`
+	// LatestCommit is the short SHA of the checkout's upstream, in source mode only.
+	LatestCommit string `json:"latest_commit,omitempty"`
+	// BuildCommit is the SHA baked into this binary at build time,
+	// empty for `go run` or builds without the -X main.Commit ldflag.
+	BuildCommit string `json:"build_commit,omitempty"`
+	UpdateAvail bool   `json:"update_available"`
+	// UpdateCheckOK distinguishes a confirmed result from an unknown one.
+	UpdateCheckOK bool `json:"update_check_ok"`
 	// UpdateMode is which path POST /api/system/update would take:
 	// "release" (verified GitHub asset) or "source" (rebuild the checkout).
 	UpdateMode string `json:"update_mode"`
@@ -142,7 +152,8 @@ func (h *Handler) SystemStatus(w http.ResponseWriter, r *http.Request) {
 			GOARCH:     runtime.GOARCH,
 			Goroutines: runtime.NumGoroutine(),
 		},
-		BuildTime: h.cfg.BuildTime,
+		BuildTime:   h.cfg.BuildTime,
+		BuildCommit: h.cfg.Commit,
 		Libvirt: LibvirtInfo{
 			Connected: h.lv.IsConnected(),
 			URI:       h.cfg.LibvirtURI,
@@ -174,20 +185,7 @@ func (h *Handler) SystemStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update check (best-effort, short timeout).
-	latest, ok := checkLatestVersion(r.Context(), h.cfg.Version)
-	if ok {
-		si.Latest = latest
-		si.UpdateAvail = isNewer(latest, h.cfg.Version)
-	}
-	// In a checkout the button rebuilds from source, where "newer" is a
-	// commit, not a published release: gating it on a GitHub tag would grey
-	// it out exactly where rebuilding is the point.
-	if h.cfg.RepoDir != "" && pathExists(filepath.Join(h.cfg.RepoDir, ".git")) {
-		si.UpdateMode = "source"
-		si.UpdateAvail = true
-	} else {
-		si.UpdateMode = "release"
-	}
+	si.checkUpdate(r.Context(), http.DefaultClient, h.cfg.RepoDir)
 
 	// Aggregate host disk (same statfs GetHostStats already does on DataDir).
 	var dstat syscall.Statfs_t
@@ -706,7 +704,7 @@ func (h *Handler) ApplyRestartSettings(w http.ResponseWriter, r *http.Request) {
 
 // ApplyLiveSettings is called by the Settings page after the user
 // saves a batch of hot-reloadable values (logging.level,
-// backup.retention_*, auth.token_ttl, etc.). The endpoint
+// auth.token_ttl, server.rate_limit_*, etc.). The endpoint
 // immediately applies them in-process — no restart. The audit log
 // records who triggered the apply.
 func (h *Handler) ApplyLiveSettings(w http.ResponseWriter, r *http.Request) {
@@ -732,16 +730,30 @@ func (h *Handler) ApplyLiveSettings(w http.ResponseWriter, r *http.Request) {
 		case "logging.level":
 			logging.SetLevel(h.settings.GetString("logging.level"))
 			applied = append(applied, k)
-		case "backup.retention_count", "backup.retention_days", "backup.verify_on_write":
-			// These are picked up on the next RunOnce; nothing to
-			// do here. We still report them as applied so the UI
-			// stops showing the "live values" badge.
+		case "backup.max_file_size_mb", "backup.verify_on_write":
+			// Read per backup run; nothing to push in-process.
+			// Reported as applied so the UI stops showing the "live values" badge.
 			applied = append(applied, k)
-		case "auth.token_ttl", "auth.allow_api_tokens", "server.trust_proxy", "server.trusted_cidrs":
-			// TokenTTL/AllowAPITokens are read per-request by the
-			// auth.Manager; trust_proxy/trusted_cidrs are read
-			// per-request by the rate limiter and the client-IP
-			// resolver. Nothing to do here either.
+		case "auth.token_ttl", "auth.allow_api_tokens",
+			"server.trust_proxy", "server.trusted_cidrs",
+			"server.rate_limit_enabled", "server.rate_limit_rps", "server.rate_limit_burst",
+			"network.vlan_aware_default",
+			"firewall.confirm_window_secs",
+			"terminal.idle_timeout_min",
+			"branding.logo", "branding.favicon",
+			"metrics.prometheus_enabled", "metrics.allow_unauthenticated",
+			"incus.allowed_profiles",
+			"alerts.webhook_secret",
+			"ha.fence_pve_enabled", "ha.fence_pve_endpoint", "ha.fence_pve_token_id",
+			"ha.fence_pve_token_secret", "ha.fence_pve_node", "ha.fence_pve_host_map",
+			"ha.fence_pve_insecure_tls",
+			"ha.cluster_cidr", "ha.management_cidrs", "ha.cp_group",
+			"ha.firewall_peers", "ha.firewall_ssh_user", "ha.firewall_ssh_key",
+			"ha.firewall_known_hosts",
+			"cluster.libvirt_transport",
+			"modules.cluster_ha":
+			// Consumed dynamically per request, per operation, or via
+			// closure from h.settings; no in-process push hook needed.
 			applied = append(applied, k)
 		}
 	}
@@ -796,6 +808,14 @@ func (h *Handler) SystemUpdate(w http.ResponseWriter, r *http.Request) {
 	mode := "release"
 	var args []string
 	if sourceMode {
+		// Source mode rebuilds the frontend and backend. Answering 202
+		// without a toolchain made the button spin to "updating" while
+		// the updater died on "npm: command not found" — tell the
+		// operator now instead of after the fact.
+		if err := sourceToolchainCheck(); err != nil {
+			jsonErr(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		mode = "source"
 		args = append(args, "--source")
 	}
@@ -860,6 +880,19 @@ func pathExists(p string) bool {
 var updaterLaunchable = func() error {
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		return errors.New("systemd-run not found; the updater needs it to survive the service restart it performs")
+	}
+	return nil
+}
+
+// sourceToolchainCheck verifies that a source-mode update can actually
+// build on this host. A package var so tests do not depend on the
+// runner's toolchain.
+var sourceToolchainCheck = func() error {
+	if _, err := exec.LookPath("go"); err != nil {
+		return errors.New("source mode needs the Go toolchain (go not found); use the release updater or install Go 1.26+ and Node.js")
+	}
+	if _, err := exec.LookPath("npm"); err != nil {
+		return errors.New("source mode needs Node.js (npm not found); use the release updater or install Node 22+")
 	}
 	return nil
 }
@@ -992,36 +1025,112 @@ func tailFile(path string, n int) ([]byte, error) {
 // install.sh and update.sh.
 const latestReleaseAPI = "https://api.github.com/repos/Slaker19/webkvm/releases/latest"
 
-// checkLatestVersion asks the GitHub API for the latest release. It is
-// best-effort and never blocks the response for more than ~2s.
-func checkLatestVersion(ctx context.Context, _ string) (string, bool) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", latestReleaseAPI, nil)
+var githubRemote = regexp.MustCompile(`^(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)$`)
+var stableReleaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-fix[0-9]+)?$`)
+var gitCommitSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+
+// sourceCommitAPI follows the same upstream as git pull in update.sh.
+func sourceCommitAPI(ctx context.Context, repoDir string) string {
+	run := func(args ...string) ([]byte, error) {
+		return sysutil.DefaultRunner.Run(ctx, "git", append([]string{"-C", repoDir}, args...)...)
+	}
+	head, err := run("symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
-		return "", false
+		return ""
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	cl := &http.Client{Timeout: 3 * time.Second}
-	resp, err := cl.Do(req)
+	upstream, err := run("for-each-ref", "--count=1", "--format=%(upstream:remotename)%09%(upstream:remoteref)", "--", strings.TrimSpace(string(head)))
 	if err != nil {
-		return "", false
+		return ""
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", false
+	remote, ref, _ := strings.Cut(strings.TrimRight(string(upstream), "\r\n"), "\t")
+	branch, ok := strings.CutPrefix(ref, "refs/heads/")
+	if remote == "" || !ok || branch == "" {
+		return ""
 	}
-	var body struct {
-		TagName string `json:"tag_name"`
+	rawURL, err := run("remote", "get-url", "--", remote)
+	if err != nil {
+		return ""
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return "", false
+	match := githubRemote.FindStringSubmatch(strings.TrimSuffix(strings.TrimSpace(string(rawURL)), ".git"))
+	if match == nil || match[2] == "." || match[2] == ".." {
+		return ""
 	}
-	return strings.TrimPrefix(body.TagName, "v"), true
+	endpoint := url.URL{
+		Scheme: "https",
+		Host:   "api.github.com",
+		Path:   "/repos/" + match[1] + "/" + match[2] + "/git/ref/heads/" + branch,
+	}
+	return endpoint.String()
 }
 
-// isNewer returns true when `latest` is a higher semver than `current`.
-// Treats non-numeric suffixes leniently.
+func (si *SystemInfo) checkUpdate(ctx context.Context, cl *http.Client, repoDir string) {
+	commitAPI := ""
+	si.UpdateMode = "release"
+	if repoDir != "" && pathExists(filepath.Join(repoDir, ".git")) {
+		si.UpdateMode = "source"
+		gitCtx, cancel := context.WithTimeout(ctx, time.Second)
+		commitAPI = sourceCommitAPI(gitCtx, repoDir)
+		cancel()
+		if commitAPI == "" {
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	fetch := func(url string, dst any) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := cl.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("http %d", resp.StatusCode)
+		}
+		return json.NewDecoder(resp.Body).Decode(dst)
+	}
+
+	if commitAPI != "" {
+		var head struct {
+			Object struct {
+				SHA string `json:"sha"`
+			} `json:"object"`
+		}
+		if err := fetch(commitAPI, &head); err != nil || !gitCommitSHA.MatchString(head.Object.SHA) {
+			return
+		}
+		si.LatestCommit = shortSHA(head.Object.SHA)
+		si.UpdateCheckOK = gitCommitSHA.MatchString(si.BuildCommit)
+		si.UpdateAvail = si.UpdateCheckOK && !strings.HasPrefix(head.Object.SHA, si.BuildCommit)
+		return
+	}
+
+	var release struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := fetch(latestReleaseAPI, &release); err != nil || !stableReleaseTag.MatchString(release.TagName) {
+		return
+	}
+	si.Latest = strings.TrimPrefix(release.TagName, "v")
+	si.UpdateCheckOK = true
+	si.UpdateAvail = isNewer(si.Latest, si.Backend.Version)
+}
+
+// shortSHA truncates a full 40-char SHA to the 7-char git abbreviation.
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// isNewer compares the numeric version first, then WebKVM's release suffixes.
 func isNewer(latest, current string) bool {
 	if current == "dev" || current == "" {
 		return latest != ""
@@ -1036,7 +1145,37 @@ func isNewer(latest, current string) bool {
 			return false
 		}
 	}
-	return false
+	latestRank, latestLevel := versionSuffix(latest)
+	currentRank, currentLevel := versionSuffix(current)
+	if latestRank != currentRank {
+		return latestRank > currentRank
+	}
+	return latestLevel > currentLevel
+}
+
+var rankedVersionSuffix = regexp.MustCompile(`^(alpha|beta|rc|fix)\.?([0-9]*)(?:-[0-9]+-g[0-9a-f]+)?$`)
+
+func versionSuffix(version string) (rank, level int) {
+	version, _, _ = strings.Cut(version, "+")
+	_, suffix, _ := strings.Cut(strings.ToLower(version), "-")
+	match := rankedVersionSuffix.FindStringSubmatch(suffix)
+	if match == nil {
+		return 3, 0
+	}
+	level, _ = strconv.Atoi(match[2])
+	switch match[1] {
+	case "alpha":
+		return 0, level
+	case "beta":
+		return 1, level
+	case "rc":
+		return 2, level
+	default: // "-fix" is shorthand for "-fix01".
+		if match[2] == "" {
+			level = 1
+		}
+		return 4, level
+	}
 }
 
 func parseSemver(v string) [3]int {

@@ -100,7 +100,7 @@ func TestCreateNetworkDirectValidatesNetworkFields(t *testing.T) {
 		Name:      "wk-test-direct-val",
 		Kind:      "direct",
 		Interface: "nonexistent-nic-12345",
-		CIDR:      "192.168.1.500/24",
+		CIDR:      "192.168.50.500/24",
 	})
 	if err == nil || !strings.Contains(err.Error(), "interface") {
 		// Non-existent interface fails first before CIDR or after interface check
@@ -172,9 +172,9 @@ func TestListNetworksReturnsOnlyBridges(t *testing.T) {
 		if n.Forward != n.Kind {
 			t.Errorf("network %q: deprecated Forward alias (%q) should mirror Kind (%q)", n.Name, n.Forward, n.Kind)
 		}
-		for _, p := range []string{"virbr", "lxdbr", "lxcbr", "docker", "br-"} {
+		for _, p := range []string{"docker", "br-"} {
 			if strings.HasPrefix(n.Name, p) {
-				t.Errorf("virtual bridge %q leaked into ListNetworks", n.Name)
+				t.Errorf("docker bridge %q leaked into ListNetworks", n.Name)
 			}
 		}
 	}
@@ -250,7 +250,8 @@ func TestGatewayFromCIDR(t *testing.T) {
 		{"192.168.100.0/24", "192.168.100.1"},
 		{"10.0.0.0/8", "10.0.0.1"},
 		{"172.16.0.0/16", "172.16.0.1"},
-		{"192.168.1.50/24", "192.168.1.50"}, // explicitly preserved if not network address
+		{"192.168.1.50/24", "192.168.1.50"},   // explicitly preserved if not network address
+		{"192.168.50.50/24", "192.168.50.50"}, // explicitly preserved if not network address
 		{"", ""},
 	}
 	for _, tc := range cases {

@@ -321,6 +321,7 @@ type JobFile struct {
 // Store is the on-disk + in-memory registry for targets, schedules, and jobs.
 type Store struct {
 	mu        sync.RWMutex
+	targetIO  sync.Map // target ID -> *sync.Mutex, serializes writes, restores and pruning
 	dataDir   string
 	targets   map[string]*Target
 	schedules map[string]*Schedule
@@ -333,6 +334,45 @@ type Store struct {
 	// target/schedule/job mutex.
 	verifiedMu sync.RWMutex
 	verified   map[string]verifiedInfo
+}
+
+// LockTarget protects a target's files and chain catalog as one operation.
+func (s *Store) LockTarget(id string) func() {
+	value, _ := s.targetIO.LoadOrStore(id, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *Store) RemoveBackupRun(tgt Target, suffix string) (int, error) {
+	defer s.LockTarget(tgt.ID)()
+	if err := s.checkBackupRunUnused(tgt, suffix); err != nil {
+		return 0, err
+	}
+	return DeleteBackupRun(tgt, suffix)
+}
+
+func (s *Store) RemoveBackupFile(tgt Target, filename string) error {
+	defer s.LockTarget(tgt.ID)()
+	if suffix := runSuffixFromFilename(filename); suffix != "" {
+		if err := s.checkBackupRunUnused(tgt, suffix); err != nil {
+			return err
+		}
+	}
+	return DeleteBackupFile(tgt, filename)
+}
+
+func (s *Store) checkBackupRunUnused(tgt Target, suffix string) error {
+	chains, err := s.backupChainRuns(NewChainStore(s.dataDir, tgt.ID))
+	if err != nil {
+		return fmt.Errorf("cannot verify backup chain dependencies: %w", err)
+	}
+	for _, runs := range chains {
+		if runs[suffix] {
+			return fmt.Errorf("backup run %s belongs to an incremental chain", suffix)
+		}
+	}
+	return nil
 }
 
 // File is the on-disk shape. The store is split into three files so
@@ -644,40 +684,71 @@ func (s *Store) loadVerified() error {
 	return nil
 }
 
-func (s *Store) saveVerified() error {
-	// Snapshot the map, not the reference: json.Marshal runs outside
-	// the lock, so handing it the live map let a concurrent
-	// RecordVerification write while the encoder was ranging over it.
-	// That is `fatal error: concurrent map read and map write`, which
-	// no recover() can catch — the whole backend dies, aborting any
-	// backup in flight. AttachVerified below already copies properly.
-	s.verifiedMu.RLock()
-	snapshot := make(map[string]verifiedInfo, len(s.verified))
-	for k, v := range s.verified {
-		snapshot[k] = v
-	}
-	s.verifiedMu.RUnlock()
+// RecordVerification persists the result without replacing the last known
+// good checksum on failure.
+func (s *Store) RecordVerification(targetID, filename, sha string, ok bool, errMsg string) error {
+	return s.recordVerification(targetID, filename, sha, ok, errMsg, false)
+}
 
+func (s *Store) recordVerification(targetID, filename, sha string, ok bool, errMsg string, compare bool) error {
+	s.verifiedMu.Lock()
+	defer s.verifiedMu.Unlock()
+	key := s.verifiedKey(targetID, filename)
+	previous := s.verified[key]
+	var mismatch error
+	if compare && ok && previous.Sha256 != "" && previous.Sha256 != sha {
+		mismatch = fmt.Errorf("checksum mismatch for %s", filename)
+		ok = false
+		errMsg = mismatch.Error()
+	}
+	if !ok {
+		sha = previous.Sha256
+	}
+	s.verified[key] = verifiedInfo{At: time.Now().UTC(), Sha256: sha, Ok: ok, Error: errMsg}
 	file := struct {
 		Version  int                     `json:"version"`
 		Verified map[string]verifiedInfo `json:"verified"`
-	}{Version: 1, Verified: snapshot}
-	return saveJSON(s.verifiedPath(), file)
+	}{Version: 1, Verified: s.verified}
+	if err := saveJSON(s.verifiedPath(), file); err != nil {
+		if previous == (verifiedInfo{}) {
+			delete(s.verified, key)
+		} else {
+			s.verified[key] = previous
+		}
+		return errors.Join(mismatch, err)
+	}
+	return mismatch
 }
 
-// RecordVerification persists the outcome of a sha256 verification of
-// one archive. ok=true stores the hash and clears the error; ok=false
-// stores the failure reason so the Files tab can show it.
-func (s *Store) RecordVerification(targetID, filename, sha string, ok bool, errMsg string) error {
-	s.verifiedMu.Lock()
-	s.verified[s.verifiedKey(targetID, filename)] = verifiedInfo{
-		At:     time.Now().UTC(),
-		Sha256: sha,
-		Ok:     ok,
-		Error:  errMsg,
+// VerifyAndRecordBackup compares a fresh digest with the saved baseline,
+// or records the first digest when the archive has no baseline yet.
+func (s *Store) VerifyAndRecordBackup(tgt Target, filename string) error {
+	file, err := VerifyBackup(tgt, filename)
+	if err != nil {
+		return errors.Join(err, s.RecordVerification(tgt.ID, filename, "", false, err.Error()))
 	}
-	s.verifiedMu.Unlock()
-	return s.saveVerified()
+	// This alias deliberately points at a different archive after each run.
+	compare := filepath.Clean(filename) != configGlobalRel && filename != filepath.Base(configGlobalRel)
+	return s.recordVerification(tgt.ID, filename, file.Sha256, true, "", compare)
+}
+
+// CheckRestoreChecksum checks the actual file that will be imported, which
+// may be a staged copy. Older unverified archives have no saved baseline.
+func (s *Store) CheckRestoreChecksum(targetID, filename, localPath string) error {
+	s.verifiedMu.RLock()
+	expected := s.verified[s.verifiedKey(targetID, filename)].Sha256
+	s.verifiedMu.RUnlock()
+	if expected == "" {
+		return nil
+	}
+	actual, err := sha256LocalFile(localPath)
+	if err != nil {
+		return fmt.Errorf("read checksum for %s: %w", filename, err)
+	}
+	if actual != expected {
+		return fmt.Errorf("checksum mismatch for %s", filename)
+	}
+	return nil
 }
 
 // AttachVerified copies each archive's most recent verification
@@ -1166,10 +1237,6 @@ func (s *Store) DeleteTarget(id string) error {
 // <UTC timestamp>.tar.gz) to prevent path traversal — without this
 // guard a caller could pass "../../etc/passwd" and we'd happily
 // delete whatever the backend user can reach.
-//
-// This is the ONLY way backups get cleaned up now: the runner
-// never auto-deletes. Operators are expected to manage disk usage
-// by hand from the Files tab on the Backup page.
 func DeleteBackupFile(tgt Target, filename string) error {
 	if !ValidBackupFilename(filename) {
 		return fmt.Errorf("invalid filename %q: expected webkvm-<host>-<UTC>.tar.gz", filename)
@@ -1180,30 +1247,19 @@ func DeleteBackupFile(tgt Target, filename string) error {
 	case TargetS3:
 		return s3Delete(tgt, filename)
 	}
-	path := filepath.Join(tgt.Path, filename)
-	// Resolve symlinks and confirm we still live under tgt.Path.
-	// filepath.EvalSymlinks returns an error if the file doesn't
-	// exist, which is the right thing — we shouldn't be removing
-	// things that aren't there.
-	real, err := filepath.EvalSymlinks(path)
+	root, err := os.OpenRoot(tgt.Path)
 	if err != nil {
 		return err
 	}
-	realTgt, err := filepath.EvalSymlinks(tgt.Path)
+	defer root.Close()
+	info, err := root.Lstat(filename)
 	if err != nil {
-		// Target path may not exist if no backup has ever run.
-		// We treat that as "file not found" rather than a hard
-		// error, matching ListBackupsOnTarget's behaviour.
-		return os.ErrNotExist
+		return err
 	}
-	if !strings.HasPrefix(real, realTgt+string(os.PathSeparator)) && real != realTgt {
-		return fmt.Errorf("file %q escapes target path", filename)
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("backup %q is not a regular file", filename)
 	}
-	// Check the resolved path is not a symlink (TOCTOU protection).
-	if fi, err := os.Lstat(real); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to remove symlink: %s", real)
-	}
-	return os.Remove(real)
+	return root.Remove(filename)
 }
 
 // DeleteBackupRun removes every archive in a single backup run from
@@ -1228,18 +1284,18 @@ func DeleteBackupRun(tgt Target, runSuffix string) (int, error) {
 		return 0, err
 	}
 	removed := 0
+	var deleteErr error
 	for _, e := range entries {
-		if e.IsDir() || !strings.Contains(e.Name(), runSuffix) {
-			continue
-		}
-		if !ValidBackupFilename(e.Name()) {
+		if e.IsDir() || runSuffixFromFilename(e.Name()) != runSuffix {
 			continue
 		}
 		if err := DeleteBackupFile(tgt, e.Name()); err == nil {
 			removed++
+		} else if !os.IsNotExist(err) {
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("delete %s: %w", e.Name(), err))
 		}
 	}
-	return removed, nil
+	return removed, deleteErr
 }
 
 // ValidBackupFilename enforces the shape used by Runner.writeBackup.

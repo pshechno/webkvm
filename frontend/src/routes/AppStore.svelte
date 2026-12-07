@@ -12,6 +12,7 @@
   import CardGridSkeleton from '$lib/components/CardGridSkeleton.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+  import Alert from '$lib/components/Alert.svelte';
   import HelperScriptsPanel from '$lib/components/HelperScriptsPanel.svelte';
   import { t } from '$lib/i18n.svelte.js';
   import { navigate } from '$lib/router.svelte.js';
@@ -199,6 +200,19 @@
 
   const isContainerDeploy = $derived(deployType === 'container');
 
+  // Cloud-init applies to helper apps and cloud OS images. The 8
+  // disk-image appliances without cloud-init support (NAS/router/firewall)
+  // silently dropped these credentials — the server now 400s them, so the
+  // dialog must not offer fields the appliance cannot honor.
+  const usesCloudInit = $derived(
+    !!deployModalApp &&
+      !!(
+        deployModalApp.cloud_init_supported ||
+        deployModalApp.is_helper_script ||
+        deployModalApp.base_image
+      )
+  );
+
   // Keep dependent state honest when the target type changes: options
   // that do not apply to the new type must not survive in the payload.
   $effect(() => {
@@ -222,13 +236,21 @@
     // Catalog ids are not held to that charset — an imported script's id
     // is "cs:<slug>" — so the suggestion is sanitised instead of handing
     // the operator a pre-filled name the server will reject.
+    const rawId = app.slug || String(app.id || 'app').replace(/^cs:/i, '');
     const base =
-      String(app.id || 'app')
+      rawId
         .replace(/[^A-Za-z0-9_.-]+/g, '-')
         .replace(/^-+|-+$/g, '')
-        .slice(0, 48) || 'app';
-    deployName = base + '-' + Math.floor(100 + Math.random() * 900);
-    deployType = app.default_type || (app.is_helper_script ? 'container' : 'container');
+        .slice(0, 48)
+        .toLowerCase() || 'app';
+    deployName = base;
+    // Container capability: helper scripts and anything with an Incus
+    // base image can be LXC; plain disk images (cloud/NAS/router) are
+    // KVM-only — offering LXC there would deploy an unrelated Ubuntu
+    // container under the appliance's name.
+    const canContainer =
+      !!app && !!(app.default_type === 'container' || app.is_helper_script || app.base_image);
+    deployType = canContainer ? app.default_type || 'container' : 'vm';
     deployVcpus = app.vcpus || 2;
     deployRamMB = app.ram_mb || 2048;
     deployDiskGB = app.disk_gb || 10;
@@ -239,7 +261,13 @@
     // those turns a detail the operator would have to know into one the
     // catalog already knows — and it stays a checkbox, so it can be
     // turned off.
-    deployGPU = hostHasGPU && deployType === 'container' && !!app.needs_gpu;
+    deployGPU =
+      hostHasGPU &&
+      deployType === 'container' &&
+      (!!app.needs_gpu ||
+        app.category === 'media' ||
+        app.category === 'ai' ||
+        /jellyfin|plex|emby|ollama|whisper|frigate/i.test(app.name || app.id || ''));
     deployProfiles = [];
     deployNesting = auth.isAdmin();
     deployPrivileged = false;
@@ -284,13 +312,18 @@
         vcpus: Number(deployVcpus) || 2,
         ram_mb: Number(deployRamMB) || 2048,
         disk_gb: Number(deployDiskGB) || 10,
-        cloud_init: {
+      };
+      // Credentials only when the appliance can consume them: the server
+      // 400s cloud-init for entries without support, so sending the fields
+      // would put a lie in the request record.
+      if (usesCloudInit) {
+        payload.cloud_init = {
           user: deployUser.trim() || 'ubuntu',
           password: deployPassword.trim(),
           ssh_key: deploySSHKey.trim() || undefined,
           hostname: deployName.trim(),
-        },
-      };
+        };
+      }
       // Container-only options are sent ONLY for a container. The server
       // ignores them on a VM anyway, but sending them would imply they
       // had an effect and make the request a poor record of what was
@@ -320,31 +353,38 @@
       // path: closeDeployModal() bails out while deploying is true, so
       // the modal could only be dismissed by reloading the page.
       deployJobId = res?.job_id || '';
+      const isContainer = deployType === 'container' || res?.type === 'container';
+      const realInstanceId = res?.id || deployJobId || deployName;
       if (deployJobId) {
         upsertTask({
           id: 'async:' + deployJobId,
           kind: 'general',
-          title: `Desplegando App: ${deployModalApp.name} (${deployName})`,
+          title: t('vms.deployingAppliance', { name: deployModalApp.name }),
           pct: 10,
-          message: 'Descargando y preparando plantilla...',
+          message: t('vms.deployDownloading'),
           status: 'running',
         });
       }
       deploySuccess = {
         job_id: deployJobId,
-        id: deployJobId,
-        name: deployName,
+        id: realInstanceId,
+        name: res?.name || deployName,
         type: deployType,
         port: deployModalApp.port || 80,
         web_path: deployModalApp.web_path || '/',
-        app_info: deployModalApp,
+        app_info: res?.app_info || deployModalApp,
         user: deployUser,
         password: deployPassword,
-        queued: true,
+        queued: !isContainer && !!deployJobId,
       };
       deploying = false;
       toast.success(
-        `${deployModalApp.name} en cola de despliegue (trabajo ${deployJobId || 'en curso'})`
+        isContainer
+          ? t('appstore.deployedSuccess', { name: deployModalApp.name })
+          : t('appstore.deployQueued', {
+              name: deployModalApp.name,
+              job: deployJobId || t('appstore.inProgress'),
+            })
       );
     } catch (err) {
       toast.error(err.message || t('appstore.deployError'));
@@ -397,19 +437,19 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-# Actualización del sistema
+# ${t('appstore.scriptSystemUpdateComment')}
 apt-get update -y
 apt-get install -y ca-certificates curl
 
-# Instalación de tu software aquí:
-echo "Instalando servicio..."
+# ${t('appstore.scriptInstallComment')}
+echo "${t('appstore.scriptServiceStarting')}"
 
-# Publicación de credenciales para WebKVM
+# ${t('appstore.scriptCredentialsComment')}
 VMIP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
 [ -z "$VMIP" ] && VMIP=$(hostname -I | awk '{print $1}')
 cat > /etc/webkvm-app.txt <<EOF
 ==========================================
- WebKVM App : Mi Aplicación
+ WebKVM App : ${t('appstore.scriptAppPlaceholder')}
  URL        : http://$VMIP:8080/
  Log        : /var/log/webkvm-provision.log
 ==========================================
@@ -424,7 +464,7 @@ EOF
     let block = '';
     switch (snippetType) {
       case 'docker':
-        block = `\n# Instalar Docker CE & Compose Plugin
+        block = `\n# ${t('appstore.scriptCommentDocker')}
 if ! command -v docker &>/dev/null; then
   apt-get update -y && apt-get install -y ca-certificates curl gnupg
   curl -fsSL https://get.docker.com | sh
@@ -432,16 +472,16 @@ if ! command -v docker &>/dev/null; then
 fi\n`;
         break;
       case 'nodejs':
-        block = `\n# Instalar Node.js LTS
+        block = `\n# ${t('appstore.scriptCommentNode')}
 curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
 apt-get install -y nodejs\n`;
         break;
       case 'python':
-        block = `\n# Instalar Python3 y venv
+        block = `\n# ${t('appstore.scriptCommentPython')}
 apt-get update -y && apt-get install -y python3 python3-pip python3-venv\n`;
         break;
       case 'systemd':
-        block = `\n# Crear servicio Systemd
+        block = `\n# ${t('appstore.scriptCommentSystemd')}
 cat > /etc/systemd/system/myapp.service <<'EOF'
 [Unit]
 Description=My Custom Application
@@ -461,7 +501,7 @@ systemctl daemon-reload
 systemctl enable --now myapp\n`;
         break;
       case 'webkvm-creds':
-        block = `\n# Bloque de Conexión WebKVM
+        block = `\n# ${t('appstore.scriptCommentConnection')}
 VMIP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
 [ -z "$VMIP" ] && VMIP=$(hostname -I | awk '{print $1}')
 cat > /etc/webkvm-app.txt <<EOF
@@ -579,6 +619,10 @@ EOF\n`;
       </div>
     </div>
 
+    <div class="mt-3">
+      <Alert variant="info">{t('appstore.deployTargetNotice')}</Alert>
+    </div>
+
     <!--
       Source switch. The curated catalog and the community scripts are
       kept as separate views rather than merged into one list: they carry
@@ -586,24 +630,33 @@ EOF\n`;
       shell run as root), and blending them would hide that distinction
       exactly where the user is choosing what to install.
     -->
-    <div class="mt-4 inline-flex rounded-xl bg-muted/60 p-1 border border-border text-xs">
-      <button
-        onclick={() => (sourceView = 'curated')}
-        class="px-3 py-1 rounded-lg font-medium transition-colors {sourceView === 'curated'
-          ? 'bg-background text-foreground shadow-sm font-semibold'
-          : 'text-muted-foreground hover:text-foreground'}"
-      >
-        {t('appstore.filterAll')}
-      </button>
-      <button
-        onclick={() => (sourceView = 'community')}
-        class="px-3 py-1 rounded-lg font-medium transition-colors {sourceView === 'community'
-          ? 'bg-background text-foreground shadow-sm font-semibold'
-          : 'text-muted-foreground hover:text-foreground'}"
-      >
-        {t('helperScripts.tab')}
-      </button>
-    </div>
+    {#if auth.isAdmin()}
+      <div class="mt-4 inline-flex rounded-xl bg-muted/60 p-1 border border-border text-xs gap-1">
+        <button
+          onclick={() => (sourceView = 'curated')}
+          class="px-3.5 py-1.5 rounded-lg font-medium transition-colors flex items-center gap-1.5 {sourceView ===
+          'curated'
+            ? 'bg-background text-foreground shadow-xs font-semibold'
+            : 'text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="package" size={13} class={sourceView === 'curated' ? 'text-accent' : ''} />
+          <span>{t('appstore.officialTab')}</span>
+        </button>
+        <button
+          onclick={() => (sourceView = 'community')}
+          class="px-3.5 py-1.5 rounded-lg font-medium transition-colors flex items-center gap-1.5 {sourceView ===
+          'community'
+            ? 'bg-background text-foreground shadow-xs font-semibold'
+            : 'text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="code" size={13} class={sourceView === 'community' ? 'text-accent' : ''} />
+          <span>{t('appstore.communityTab')}</span>
+          <span class="text-[10px] px-1.5 py-0.2 rounded-full bg-accent/15 text-accent font-bold"
+            >630+</span
+          >
+        </button>
+      </div>
+    {/if}
 
     {#if sourceView === 'curated'}
       <!-- Search & Filters Toolbar -->
@@ -618,6 +671,7 @@ EOF\n`;
           <input
             type="text"
             placeholder={t('appstore.searchPlaceholder')}
+            aria-label={t('appstore.searchPlaceholder')}
             bind:value={searchQuery}
             class="w-full pl-9 pr-3 py-1.5 rounded-xl bg-background border border-border text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent"
           />
@@ -682,7 +736,7 @@ EOF\n`;
 
   <!-- Main Content Grid -->
   <div class="p-4 sm:p-6">
-    {#if sourceView === 'community'}
+    {#if sourceView === 'community' && auth.isAdmin()}
       <HelperScriptsPanel onDeploy={openDeployModal} />
     {:else if loading}
       <CardGridSkeleton count={8} cols="grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" />
@@ -788,8 +842,9 @@ EOF\n`;
               <span>•</span>
               <span>{app.disk_gb} GB</span>
               {#if app.base_image}
-                <span class="ml-auto text-[10px] text-muted-foreground/80 truncate max-w-[90px]"
-                  >{app.base_image}</span
+                <span
+                  class="ml-auto text-[10px] text-muted-foreground/80 truncate max-w-[90px]"
+                  title={app.base_image}>{app.base_image}</span
                 >
               {/if}
             </div>
@@ -802,7 +857,7 @@ EOF\n`;
                 <button
                   onclick={() => openScriptStudio(app)}
                   class="p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-                  title="Editar script / configuración"
+                  title={t('appstore.editScriptConfig')}
                 >
                   <Icon name="pencil" size={13} />
                 </button>
@@ -810,8 +865,8 @@ EOF\n`;
                   <button
                     onclick={() => deleteApp(app)}
                     class="p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
-                    aria-label="Eliminar app"
-                    title="Eliminar app"
+                    aria-label={t('appstore.deleteAppTitle')}
+                    title={t('appstore.deleteAppTitle')}
                   >
                     <Icon name="trash" size={13} />
                   </button>
@@ -824,7 +879,7 @@ EOF\n`;
                   target="_blank"
                   rel="noopener noreferrer"
                   class="p-1.5 rounded-lg text-muted-foreground hover:text-accent hover:bg-muted transition-colors inline-flex items-center"
-                  title="Documentación oficial"
+                  title={t('appstore.officialDocs')}
                 >
                   <Icon name="externalLink" size={13} />
                 </a>
@@ -836,7 +891,7 @@ EOF\n`;
                 onclick={() => openDeployModal(app)}
                 class="ml-auto font-semibold flex items-center gap-1 shadow-sm"
               >
-                <span>Desplegar 1-Clic</span>
+                <span>{t('appstore.deployOneClick')}</span>
                 <Icon name="arrowRight" size={12} />
               </Button>
             </div>
@@ -864,8 +919,10 @@ EOF\n`;
             <Icon name="package" size={20} />
           </div>
           <div>
-            <Dialog.Title>Desplegar {deployModalApp.name}</Dialog.Title>
-            <Dialog.Description>Configuración rápida en 1-clic</Dialog.Description>
+            <Dialog.Title
+              >{t('appstore.deployModalTitle', { name: deployModalApp.name })}</Dialog.Title
+            >
+            <Dialog.Description>{t('appstore.quickSetup')}</Dialog.Description>
           </div>
         </div>
       </Dialog.Header>
@@ -880,11 +937,10 @@ EOF\n`;
           </div>
           <div>
             <h4 class="text-base font-bold text-foreground">
-              {deploySuccess.name} está en cola de despliegue
+              {t('appstore.deployQueuedTitle', { name: deploySuccess.name })}
             </h4>
             <p class="text-xs text-muted-foreground mt-1 max-w-sm">
-              La instalación se ejecuta en segundo plano. La instancia aparecerá en tu lista cuando
-              termine; puedes seguirla en Detalles → Tareas.
+              {t('appstore.deployQueuedDescription')}
             </p>
           </div>
 
@@ -893,38 +949,48 @@ EOF\n`;
             class="w-full rounded-xl bg-muted/40 border border-border p-4 text-left font-mono text-xs space-y-2"
           >
             <div class="flex items-center justify-between">
-              <span class="text-muted-foreground">Instancia:</span>
+              <span class="text-muted-foreground">{t('appstore.instanceLabel')}:</span>
               <span class="text-foreground font-bold">{deploySuccess.name}</span>
             </div>
             <div class="flex items-center justify-between">
-              <span class="text-muted-foreground">Trabajo:</span>
+              <span class="text-muted-foreground">{t('appstore.jobLabel')}:</span>
               <span class="text-foreground font-bold">{deploySuccess.job_id || '—'}</span>
             </div>
             <div class="flex items-center justify-between gap-2 min-w-0">
-              <span class="text-muted-foreground shrink-0">Puerto Servicio:</span>
+              <span class="text-muted-foreground shrink-0">{t('appstore.servicePortLabel')}:</span>
               <span class="text-accent font-bold truncate"
                 >:{deploySuccess.port}{deploySuccess.web_path}</span
               >
             </div>
             {#if deploySuccess.user}
               <div class="flex items-center justify-between gap-2 min-w-0">
-                <span class="text-muted-foreground shrink-0">Usuario Inicial:</span>
+                <span class="text-muted-foreground shrink-0">{t('appstore.initialUser')}:</span>
                 <span class="text-foreground font-bold truncate">{deploySuccess.user}</span>
               </div>
             {/if}
             {#if deploySuccess.password}
               <div class="flex items-center justify-between gap-2 min-w-0">
-                <span class="text-muted-foreground shrink-0">Password Inicial:</span>
+                <span class="text-muted-foreground shrink-0">{t('appstore.initialPassword')}:</span>
                 <span class="text-warning font-bold break-all">{deploySuccess.password}</span>
               </div>
             {/if}
           </div>
 
           <div class="flex items-center gap-3 w-full mt-2">
-            <!-- No "Ver Instancia" link: the deployment is still queued,
-                 so the instance does not exist yet and its id is not
-                 known. Navigating to /vms/<job_id> just opened a
-                 not-found page. -->
+            {#if !deploySuccess.queued && deploySuccess.id}
+              <Button
+                variant="outline"
+                class="w-full font-semibold"
+                onclick={() => {
+                  const targetId = deploySuccess.id;
+                  closeDeployModal();
+                  navigate(`/vms/${targetId}`);
+                }}
+              >
+                <Icon name="terminal" size={14} class="mr-1.5" />
+                <span>{t('appstore.viewInstance')}</span>
+              </Button>
+            {/if}
             <Button
               variant="primary"
               class="w-full font-semibold"
@@ -934,53 +1000,66 @@ EOF\n`;
               }}
             >
               <Icon name="check" size={14} class="mr-1.5" />
-              <span>Finalizar</span>
+              <span>{t('appstore.finish')}</span>
             </Button>
           </div>
         </div>
       {:else}
         <!-- Form Content -->
         <div class="py-4 space-y-4 overflow-y-auto flex-1 min-w-0">
-          <!-- Target Environment (LXC vs VM) -->
+          <!-- Target Environment (LXC vs VM). Disk-image appliances are
+               KVM-only: the LXC option is hidden rather than shown as
+               something that would silently deploy the wrong OS. -->
           <div>
             <span class="text-xs font-semibold text-foreground block mb-1.5"
-              >Entorno de Ejecución</span
+              >{t('appstore.executionEnvironment')}</span
             >
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onclick={() => (deployType = 'container')}
-                class="flex flex-col items-start p-3 rounded-xl border text-left transition-all {deployType ===
-                'container'
-                  ? 'border-success bg-success/10 text-foreground font-semibold shadow-sm'
-                  : 'border-border bg-card text-muted-foreground hover:bg-muted'}"
-              >
-                <div class="flex items-center gap-1.5 text-success font-semibold mb-0.5">
-                  <Icon name="box" size={14} />
-                  <span>Incus LXC</span>
-                  <span class="text-[10px] px-1 py-0.2 rounded bg-success/20">Recomendado</span>
-                </div>
-                <span class="text-[11px] text-muted-foreground font-normal"
-                  >Arranque en ~3s, bajo consumo de RAM.</span
+            {#if deployModalApp && (deployModalApp.default_type === 'container' || deployModalApp.is_helper_script || deployModalApp.base_image)}
+              <div class="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onclick={() => (deployType = 'container')}
+                  class="flex flex-col items-start p-3 rounded-xl border text-left transition-all {deployType ===
+                  'container'
+                    ? 'border-success bg-success/10 text-foreground font-semibold shadow-sm'
+                    : 'border-border bg-card text-muted-foreground hover:bg-muted'}"
                 >
-              </button>
-              <button
-                type="button"
-                onclick={() => (deployType = 'vm')}
-                class="flex flex-col items-start p-3 rounded-xl border text-left transition-all {deployType ===
-                'vm'
-                  ? 'border-accent bg-accent/10 text-foreground font-semibold shadow-sm'
-                  : 'border-border bg-card text-muted-foreground hover:bg-muted'}"
-              >
-                <div class="flex items-center gap-1.5 text-accent font-semibold mb-0.5">
-                  <Icon name="cpu" size={14} />
-                  <span>KVM Virtual Machine</span>
-                </div>
-                <span class="text-[11px] text-muted-foreground font-normal"
-                  >Aislamiento de kernel completo.</span
+                  <div class="flex items-center gap-1.5 text-success font-semibold mb-0.5">
+                    <Icon name="box" size={14} />
+                    <span>Incus LXC</span>
+                    <span class="text-[10px] px-1 py-0.2 rounded bg-success/20"
+                      >{t('appstore.recommended')}</span
+                    >
+                  </div>
+                  <span class="text-[11px] text-muted-foreground font-normal"
+                    >{t('appstore.lxcBootHelper')}</span
+                  >
+                </button>
+                <button
+                  type="button"
+                  onclick={() => (deployType = 'vm')}
+                  class="flex flex-col items-start p-3 rounded-xl border text-left transition-all {deployType ===
+                  'vm'
+                    ? 'border-accent bg-accent/10 text-foreground font-semibold shadow-sm'
+                    : 'border-border bg-card text-muted-foreground hover:bg-muted'}"
                 >
-              </button>
-            </div>
+                  <div class="flex items-center gap-1.5 text-accent font-semibold mb-0.5">
+                    <Icon name="cpu" size={14} />
+                    <span>KVM Virtual Machine</span>
+                  </div>
+                  <span class="text-[11px] text-muted-foreground font-normal"
+                    >{t('appstore.kernelIsolation')}</span
+                  >
+                </button>
+              </div>
+            {:else}
+              <div
+                class="flex items-center gap-1.5 text-accent font-semibold text-xs p-3 rounded-xl border border-accent bg-accent/10"
+              >
+                <Icon name="cpu" size={14} />
+                <span>KVM Virtual Machine</span>
+              </div>
+            {/if}
           </div>
 
           <!-- Name & Network -->
@@ -989,19 +1068,20 @@ EOF\n`;
               <label
                 for="deploy-instance-name"
                 class="text-xs font-semibold text-foreground block mb-1"
-                >Nombre de la Instancia *</label
+                >{t('appstore.instanceNameRequired')}</label
               >
               <Input
                 id="deploy-instance-name"
                 bind:value={deployName}
-                placeholder="mi-app"
+                placeholder={t('appstore.instanceNamePlaceholder')}
                 class="w-full"
               />
             </div>
             <div>
               <label
                 for="deploy-network-select"
-                class="text-xs font-semibold text-foreground block mb-1">Red / Bridge *</label
+                class="text-xs font-semibold text-foreground block mb-1"
+                >{t('appstore.networkBridgeRequired')}</label
               >
               <select
                 id="deploy-network-select"
@@ -1009,7 +1089,7 @@ EOF\n`;
                 class="input w-full text-xs"
               >
                 {#if networks.length === 0}
-                  <option value="default">default (automático)</option>
+                  <option value="default">{t('appstore.defaultNetwork')}</option>
                 {:else}
                   {#each networks as n (n.name)}
                     <option value={n.name}>{networkLabel(n)}</option>
@@ -1071,77 +1151,99 @@ EOF\n`;
             </label>
           {/if}
 
-          <!-- Credentials (User, Root/Sudo Password, SSH Key) -->
-          <div class="rounded-xl border border-border bg-muted/20 p-3.5 space-y-3">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                <Icon name="lock" size={13} class="text-accent" />
-                <span>Credenciales de Acceso (Usuario & Root)</span>
-              </span>
-              <button
-                type="button"
-                onclick={generateNewPassword}
-                class="text-[11px] text-accent hover:underline flex items-center gap-1"
-                title="Generar nueva contraseña segura"
-              >
-                <Icon name="refresh" size={11} />
-                <span>Generar nueva</span>
-              </button>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label for="deploy-user-input" class="text-[11px] text-muted-foreground block mb-1">
-                  Usuario del Sistema
-                </label>
-                <Input
-                  id="deploy-user-input"
-                  bind:value={deployUser}
-                  placeholder="ubuntu"
-                  class="w-full text-xs font-mono"
-                />
+          <!-- Credentials (User, Root/Sudo Password, SSH Key). Hidden for
+               appliances without cloud-init: those boot with their vendor
+               default login (e.g. admin/opnsense from the catalog notes),
+               never with what would be typed here. -->
+          {#if usesCloudInit}
+            <div class="rounded-xl border border-border bg-muted/20 p-3.5 space-y-3">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                  <Icon name="lock" size={13} class="text-accent" />
+                  <span>{t('appstore.accessCredentials')}</span>
+                </span>
+                <button
+                  type="button"
+                  onclick={generateNewPassword}
+                  class="text-[11px] text-accent hover:underline flex items-center gap-1"
+                  title={t('appstore.generatePasswordTitle')}
+                >
+                  <Icon name="refresh" size={11} />
+                  <span>{t('appstore.generatePassword')}</span>
+                </button>
               </div>
-              <div>
-                <label for="deploy-pass-input" class="text-[11px] text-muted-foreground block mb-1">
-                  Contraseña (Root / Sudo) *
-                </label>
-                <div class="relative">
-                  <input
-                    id="deploy-pass-input"
-                    type={showDeployPassword ? 'text' : 'password'}
-                    bind:value={deployPassword}
-                    class="w-full pl-2.5 pr-8 py-1.5 rounded-xl bg-background border border-border text-xs font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-accent/40"
-                    placeholder="Mínimo 6 caracteres"
-                  />
-                  <button
-                    type="button"
-                    onclick={() => (showDeployPassword = !showDeployPassword)}
-                    class="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                    title={showDeployPassword ? 'Ocultar' : 'Mostrar'}
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    for="deploy-user-input"
+                    class="text-[11px] text-muted-foreground block mb-1"
                   >
-                    <Icon name={showDeployPassword ? 'eyeOff' : 'eye'} size={14} />
-                  </button>
+                    {t('appstore.systemUser')}
+                  </label>
+                  <Input
+                    id="deploy-user-input"
+                    bind:value={deployUser}
+                    placeholder="ubuntu"
+                    class="w-full text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label
+                    for="deploy-pass-input"
+                    class="text-[11px] text-muted-foreground block mb-1"
+                  >
+                    {t('appstore.rootPasswordRequired')}
+                  </label>
+                  <div class="relative">
+                    <input
+                      id="deploy-pass-input"
+                      type={showDeployPassword ? 'text' : 'password'}
+                      bind:value={deployPassword}
+                      class="w-full pl-2.5 pr-8 py-1.5 rounded-xl bg-background border border-border text-xs font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-accent/40"
+                      placeholder={t('appstore.minimumPassword')}
+                    />
+                    <button
+                      type="button"
+                      onclick={() => (showDeployPassword = !showDeployPassword)}
+                      class="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      title={showDeployPassword ? 'Ocultar' : 'Mostrar'}
+                    >
+                      <Icon name={showDeployPassword ? 'eyeOff' : 'eye'} size={14} />
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <details class="text-xs pt-1">
-              <summary
-                class="cursor-pointer text-muted-foreground hover:text-foreground select-none font-medium text-[11px]"
-              >
-                + Clave SSH Pública (Opcional)
-              </summary>
-              <div class="mt-2">
-                <textarea
-                  id="deploy-ssh-key-input"
-                  bind:value={deploySSHKey}
-                  rows="2"
-                  placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
-                  class="w-full p-2 rounded-xl bg-background border border-border text-xs font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-accent/40"
-                ></textarea>
-              </div>
-            </details>
-          </div>
+              <details class="text-xs pt-1">
+                <summary
+                  class="cursor-pointer text-muted-foreground hover:text-foreground select-none font-medium text-[11px]"
+                >
+                  {t('appstore.publicSSHOptional')}
+                </summary>
+                <div class="mt-2">
+                  <textarea
+                    id="deploy-ssh-key-input"
+                    bind:value={deploySSHKey}
+                    rows="2"
+                    placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+                    class="w-full p-2 rounded-xl bg-background border border-border text-xs font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-accent/40"
+                  ></textarea>
+                </div>
+              </details>
+            </div>
+          {/if}
+
+          <!-- Catalog notes: the trusted per-appliance truth (default
+               logins, RAM floors, installer quirks) that no derived
+               field can replace. -->
+          {#if deployModalApp?.notes}
+            <p
+              class="text-[11px] text-muted-foreground rounded-xl border border-border bg-muted/20 p-3"
+            >
+              {deployModalApp.notes}
+            </p>
+          {/if}
 
           <!-- Resources -->
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1173,7 +1275,7 @@ EOF\n`;
             </div>
             <div>
               <label for="deploy-disk" class="text-xs text-muted-foreground block mb-1"
-                >Disco (GB)</label
+                >{t('appstore.diskGbLabel')}</label
               >
               <Input
                 id="deploy-disk"
@@ -1296,7 +1398,7 @@ EOF\n`;
           {#if deploying}
             <div class="pt-2 space-y-2">
               <div class="flex items-center justify-between text-xs font-semibold text-accent">
-                <span>Desplegando contenedor y ejecutando aprovisionamiento...</span>
+                <span>{t('appstore.deployProgress')}</span>
                 <span>{deployProgress}%</span>
               </div>
               <div class="w-full h-2 rounded-full bg-muted overflow-hidden">
@@ -1312,7 +1414,7 @@ EOF\n`;
         <!-- Footer Buttons -->
         <Dialog.Footer>
           <Button variant="outline" size="sm" onclick={closeDeployModal} disabled={deploying}>
-            Cancelar
+            {t('common.cancel')}
           </Button>
           <Button
             variant="primary"
@@ -1323,10 +1425,10 @@ EOF\n`;
           >
             {#if deploying}
               <Spinner size="sm" class="mr-1.5" />
-              <span>Desplegando...</span>
+              <span>{t('appstore.deploying')}</span>
             {:else}
               <Icon name="zap" size={14} class="mr-1.5 text-warning" />
-              <span>Lanzar en 1-Clic</span>
+              <span>{t('appstore.launchOneClick')}</span>
             {/if}
           </Button>
         </Dialog.Footer>
@@ -1348,10 +1450,10 @@ EOF\n`;
           <div>
             <h3 class="text-base font-bold text-foreground">
               {editingApp
-                ? `Editar Helper Script: ${editingApp.name}`
-                : 'Script Studio (Crear Helper Script Propio)'}
+                ? t('appstore.scriptStudioEditTitle', { name: editingApp.name })
+                : t('appstore.scriptStudioNewTitle')}
             </h3>
-            <p class="text-xs text-muted-foreground">Exclusivo para administradores de WebKVM</p>
+            <p class="text-xs text-muted-foreground">{t('appstore.scriptStudioAdminOnly')}</p>
           </div>
         </div>
         <button
@@ -1367,24 +1469,24 @@ EOF\n`;
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label for="script-id-input" class="text-xs font-semibold text-foreground block mb-1"
-              >ID Único *</label
+              >{t('appstore.scriptIdRequired')}</label
             >
             <Input
               id="script-id-input"
               bind:value={scriptForm.id}
               disabled={!!editingApp}
-              placeholder="mi-app"
+              placeholder={t('appstore.instanceNamePlaceholder')}
               class="w-full"
             />
           </div>
           <div>
             <label for="script-name-input" class="text-xs font-semibold text-foreground block mb-1"
-              >Nombre de la Aplicación *</label
+              >{t('appstore.scriptNameRequired')}</label
             >
             <Input
               id="script-name-input"
               bind:value={scriptForm.name}
-              placeholder="Mi Aplicación"
+              placeholder={t('appstore.scriptNamePlaceholder')}
               class="w-full"
             />
           </div>
@@ -1392,12 +1494,12 @@ EOF\n`;
 
         <div>
           <label for="script-desc-input" class="text-xs font-semibold text-foreground block mb-1"
-            >Descripción</label
+            >{t('appstore.applianceDescription')}</label
           >
           <Input
             id="script-desc-input"
             bind:value={scriptForm.description}
-            placeholder="Descripción de la app..."
+            placeholder={t('appstore.scriptDescriptionPlaceholder')}
             class="w-full"
           />
         </div>
@@ -1405,38 +1507,38 @@ EOF\n`;
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
             <label for="script-cat-select" class="text-xs font-semibold text-foreground block mb-1"
-              >Categoría</label
+              >{t('appstore.applianceCategory')}</label
             >
             <select
               id="script-cat-select"
               bind:value={scriptForm.category}
               class="input w-full text-xs"
             >
-              <option value="devops">DevOps & Docker</option>
-              <option value="networking">Redes & DNS</option>
-              <option value="monitoring">Monitorización</option>
-              <option value="security">Seguridad & VPN</option>
-              <option value="productivity">Productividad</option>
-              <option value="automation">Automatización</option>
-              <option value="media">Media & Home</option>
+              <option value="devops">{t('appstore.catDevops')}</option>
+              <option value="networking">{t('appstore.catNetworking')}</option>
+              <option value="monitoring">{t('appstore.catMonitoring')}</option>
+              <option value="security">{t('appstore.catSecurity')}</option>
+              <option value="productivity">{t('appstore.catProductivity')}</option>
+              <option value="automation">{t('appstore.catAutomation')}</option>
+              <option value="media">{t('appstore.catMedia')}</option>
             </select>
           </div>
           <div>
             <label for="script-type-select" class="text-xs font-semibold text-foreground block mb-1"
-              >Tipo Predeterminado</label
+              >{t('appstore.scriptDefaultType')}</label
             >
             <select
               id="script-type-select"
               bind:value={scriptForm.default_type}
               class="input w-full text-xs"
             >
-              <option value="container">Contenedor LXC (Incus)</option>
-              <option value="vm">Máquina KVM</option>
+              <option value="container">{t('appstore.filterLXC')}</option>
+              <option value="vm">{t('appstore.filterKVM')}</option>
             </select>
           </div>
           <div>
             <label for="script-base-select" class="text-xs font-semibold text-foreground block mb-1"
-              >Imagen Base</label
+              >{t('appstore.scriptBaseImage')}</label
             >
             <select
               id="script-base-select"
@@ -1454,7 +1556,7 @@ EOF\n`;
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label for="script-port-input" class="text-xs font-semibold text-foreground block mb-1"
-              >Puerto de Acceso</label
+              >{t('appstore.scriptAccessPort')}</label
             >
             <Input
               id="script-port-input"
@@ -1467,7 +1569,8 @@ EOF\n`;
           <div>
             <label
               for="script-webpath-input"
-              class="text-xs font-semibold text-foreground block mb-1">Ruta Web</label
+              class="text-xs font-semibold text-foreground block mb-1"
+              >{t('appstore.scriptWebPath')}</label
             >
             <Input
               id="script-webpath-input"
@@ -1482,16 +1585,16 @@ EOF\n`;
         <div class="pt-2">
           <div class="flex items-center justify-between mb-1.5">
             <label for="script-textarea" class="text-xs font-semibold text-foreground"
-              >Script de Aprovisionamiento Bash (Root)</label
+              >{t('appstore.scriptProvisionLabel')}</label
             >
             <span class="text-[10px] text-muted-foreground font-mono"
-              >Ejecutado al primer arranque</span
+              >{t('appstore.scriptFirstBoot')}</span
             >
           </div>
 
           <!-- Snippet Insertion Pills -->
           <div class="flex flex-wrap items-center gap-1.5 mb-2">
-            <span class="text-[11px] text-muted-foreground">Insertar:</span>
+            <span class="text-[11px] text-muted-foreground">{t('appstore.insertSnippet')}:</span>
             <button
               type="button"
               onclick={() => insertScriptSnippet('docker')}
@@ -1542,7 +1645,7 @@ EOF\n`;
       <!-- Drawer Footer -->
       <div class="pt-4 border-t border-border flex items-center justify-end gap-2">
         <Button variant="outline" size="sm" onclick={() => (showScriptStudio = false)}>
-          Cancelar
+          {t('common.cancel')}
         </Button>
         <Button
           variant="primary"
@@ -1553,10 +1656,10 @@ EOF\n`;
         >
           {#if savingScript}
             <Spinner size="sm" class="mr-1.5" />
-            <span>Guardando...</span>
+            <span>{t('common.saving')}</span>
           {:else}
             <Icon name="save" size={14} class="mr-1.5" />
-            <span>Guardar en Catálogo</span>
+            <span>{t('appstore.saveToCatalog')}</span>
           {/if}
         </Button>
       </div>

@@ -59,7 +59,6 @@
 </script>
 
 <div class="space-y-3">
-  <!-- Barra de búsqueda y Categorías -->
   <div class="space-y-2">
     <!-- Buscador -->
     <div class="relative w-full">
@@ -86,11 +85,10 @@
       {/if}
     </div>
 
-    <!-- Píldoras de Categoría -->
     {#if categories.length > 0}
       <div
         role="tablist"
-        aria-label="Categorías"
+        aria-label={t('imageCatalog.categories')}
         class="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none"
       >
         {#each categories as cat (cat.id)}
@@ -161,9 +159,9 @@
               class="font-semibold text-xs text-foreground tracking-tight flex items-center gap-1.5 truncate"
             >
               {#if isSelected}
-                <span class="{accentText} text-xs shrink-0">✓</span>
+                <Icon name="check" size={12} class="{accentText} shrink-0" />
               {/if}
-              <span class="truncate">{getItemName(item)}</span>
+              <span class="truncate" title={getItemName(item)}>{getItemName(item)}</span>
             </span>
 
             <div class="flex items-center gap-1 shrink-0">

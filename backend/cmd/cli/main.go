@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,7 +31,7 @@ var (
 func main() {
 	server := os.Getenv("WEBKVM_SERVER")
 	if server == "" {
-		server = "https://127.0.0.1:8080"
+		server = detectLocalServer()
 	}
 	tokenFlag := os.Getenv("WEBKVM_TOKEN")
 	insecure := os.Getenv("WEBKVM_INSECURE") != "0"
@@ -78,6 +79,10 @@ func main() {
 		}
 		return
 	}
+	if command[0] == "ha" {
+		// Local, root-only: works without a WebKVM token (it never calls the API).
+		os.Exit(runHA(command[1:], defaultHADepsEnv(), jsonOutput))
+	}
 	if command[0] == "logout" {
 		_ = os.Remove(tokenConfigPath())
 		fmt.Println("logged out (cached token removed)")
@@ -100,13 +105,51 @@ func main() {
 	}
 }
 
+// detectLocalServer reads {DATA_DIR}/config.json (written by the installer
+// and the Settings page) so a host-local admin on a custom port or plain
+// HTTP does not have to pass --server (GitHub issue #5). Falls back to the
+// historical default when the file is missing or unreadable (non-root).
+func detectLocalServer() string {
+	dataDir := os.Getenv("DATA_DIR")
+	if dataDir == "" {
+		dataDir = "/opt/webkvm"
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "config.json"))
+	if err == nil {
+		var f struct {
+			Values map[string]any `json:"values"`
+		}
+		if json.Unmarshal(raw, &f) == nil {
+			scheme := "http"
+			if s, _ := f.Values["server.tls_cert"].(string); s != "" {
+				scheme = "https"
+			}
+			if s, _ := f.Values["server.tls_domain"].(string); s != "" {
+				scheme = "https"
+			}
+			// A wildcard bind is not dialable; use loopback instead.
+			host := "127.0.0.1"
+			if b, _ := f.Values["server.bind_addr"].(string); b != "" && b != "0.0.0.0" && b != "::" && b != "[::]" {
+				host = b
+			}
+			port := 8080
+			if p, ok := f.Values["server.port"].(float64); ok && p > 0 {
+				port = int(p)
+			}
+			return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, strconv.Itoa(port)))
+		}
+	}
+	return "https://127.0.0.1:8080"
+}
+
 func usage() {
 	fmt.Println(`webkvm-cli — WebKVM Management CLI
 
 Usage: webkvm-cli [OPTIONS] <COMMAND> [ARGS...]
 
 Options:
-  --server URL    WebKVM server URL (default: https://127.0.0.1:8080 or $WEBKVM_SERVER)
+  --server URL    WebKVM server URL (default: {DATA_DIR}/config.json autodetect,
+                  then https://127.0.0.1:8080 or $WEBKVM_SERVER)
   --token TOKEN   API token or JWT (or $WEBKVM_TOKEN). Auto-detected on localhost!
   --insecure      Skip TLS verification for self-signed certificates (default: true)
   --json          Output raw JSON (ideal for jq and scripting)
@@ -120,9 +163,13 @@ System Commands:
   status               Check server status & health
   info                 Show host system hardware & virtualization info
   restart              Restart WebKVM backend service
+  updates list         List available host package updates
+  updates refresh      Refresh package repositories
+  updates upgrade [pkg...]  Upgrade all packages (or only the named ones)
   settings list        List all server settings and values
   settings get <key>   Get value of a setting
   settings set <k> <v> Update setting value
+  settings reboot      Reboot the host machine
   audit list [--limit] View system audit log entries
 
 Virtual Machine & Container Commands:
@@ -183,15 +230,22 @@ Cloud-Init Snippets:
   snippets create --name <name> [--file <path>] [--type user-data] [--category custom]
   snippets delete <id> Delete a custom snippet
 
+  ha deps check [--storage] [--json]
+                       Cluster/HA packages on THIS node (read-only, no token needed)
+  ha deps install [--storage] [--accept-experimental] [--yes] [--json]
+                       Install them here as root; exit 10/11/12/13 explain what is left
+
 Network Commands:
   networks list        List virtual networks and bridges
   networks show <id>   Show network details
+  networks create <name> [--kind isolated|nat|direct] [--cidr <cidr>] [--vlan-aware] [--iface <nic>] [--dhcp]
   networks start <id> | stop <id> | delete <id>
   networks leases <id> List active DHCP leases on network
 
 User & Token Commands:
   users list           List user accounts
   users create <user> <pass> [--role admin|operator|viewer]
+  users update <user> [--password <p>] [--role <r>] [--email <e>] [--active <bool>]
   users delete <user>
   tokens list          List API tokens
   tokens create <name> Create new API token
@@ -231,6 +285,15 @@ func resolveToken(server, tokenFlag string) string {
 		h := u.Hostname()
 		if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "" {
 			isLocal = true
+		} else if addrs, err := net.InterfaceAddrs(); err == nil {
+			// The server may bind a specific LAN IP (config.json) — still
+			// local if that address belongs to this machine.
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok && ipn.IP.String() == h {
+					isLocal = true
+					break
+				}
+			}
 		}
 	}
 
@@ -415,6 +478,13 @@ func (c *client) do(method, path string, body any) ([]byte, error) {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// Issue #5: an https guess against a plain-HTTP listener dies in the
+		// TLS handshake. Flip to http:// on the same host:port and retry once,
+		// then remember the working scheme for the rest of the run.
+		if strings.Contains(err.Error(), "HTTP response to HTTPS client") && strings.HasPrefix(c.server, "https://") {
+			c.server = "http://" + strings.TrimPrefix(c.server, "https://")
+			return c.do(method, path, body)
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -526,8 +596,14 @@ func run(server, token string, insecure bool, cmd []string) error {
 	case "backup":
 		return runBackup(c, cmd)
 
+	case "updates":
+		return runUpdates(c, cmd)
+
 	case "snippets":
 		return runSnippets(c, cmd)
+
+	case "firewall":
+		return runFirewallCluster(cmd[1:])
 	}
 
 	return fmt.Errorf("unknown command %q", cmd[0])
@@ -1173,7 +1249,7 @@ func runStorage(c *client, cmd []string) error {
 
 func runNetworks(c *client, cmd []string) error {
 	if len(cmd) < 2 {
-		return fmt.Errorf("networks requires a subcommand (list|show|start|stop|delete|leases)")
+		return fmt.Errorf("networks requires a subcommand (list|show|create|start|stop|delete|leases)")
 	}
 	switch cmd[1] {
 	case "list":
@@ -1187,9 +1263,13 @@ func runNetworks(c *client, cmd []string) error {
 		var arr []map[string]any
 		_ = json.Unmarshal(out, &arr)
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "NAME\tFORWARD\tCIDR\tACTIVE\tAUTOSTART")
+		fmt.Fprintln(w, "NAME\tFORWARD\tCIDR\tVLAN\tACTIVE\tAUTOSTART")
 		for _, n := range arr {
-			fmt.Fprintf(w, "%v\t%v\t%v\t%v\t%v\n", n["name"], n["forward"], n["cidr"], n["active"], n["autostart"])
+			vlan := "no"
+			if va, ok := n["vlan_aware"].(bool); ok && va {
+				vlan = "yes"
+			}
+			fmt.Fprintf(w, "%v\t%v\t%v\t%v\t%v\t%v\n", n["name"], n["forward"], n["cidr"], vlan, n["active"], n["autostart"])
 		}
 		return w.Flush()
 
@@ -1210,17 +1290,76 @@ func runNetworks(c *client, cmd []string) error {
 					b, _ := json.Marshal(n)
 					return printRawJSON(b)
 				}
-				fmt.Printf("Name:      %v\n", n["name"])
-				fmt.Printf("Forward:   %v\n", n["forward"])
-				fmt.Printf("CIDR:      %v\n", n["cidr"])
-				fmt.Printf("Gateway:   %v\n", n["gateway"])
-				fmt.Printf("DHCP:      %v\n", n["dhcp"])
-				fmt.Printf("Active:    %v\n", n["active"])
-				fmt.Printf("Autostart: %v\n", n["autostart"])
+				fmt.Printf("Name:       %v\n", n["name"])
+				fmt.Printf("Forward:    %v\n", n["forward"])
+				fmt.Printf("CIDR:       %v\n", n["cidr"])
+				fmt.Printf("Gateway:    %v\n", n["gateway"])
+				fmt.Printf("DHCP:       %v\n", n["dhcp"])
+				fmt.Printf("VLAN-Aware: %v\n", n["vlan_aware"])
+				fmt.Printf("Active:     %v\n", n["active"])
+				fmt.Printf("Autostart:  %v\n", n["autostart"])
 				return nil
 			}
 		}
 		return fmt.Errorf("network %q not found", want)
+
+	case "create":
+		if len(cmd) < 3 {
+			return fmt.Errorf("networks create requires a network name (e.g. webkvm-cli networks create br-lan --kind isolated)")
+		}
+		name := cmd[2]
+		kind := "isolated"
+		cidr := ""
+		iface := ""
+		vlanAware := false
+		dhcp := false
+		autostart := true
+
+		for i := 3; i < len(cmd); i++ {
+			switch cmd[i] {
+			case "--kind":
+				if i+1 < len(cmd) {
+					kind = cmd[i+1]
+					i++
+				}
+			case "--cidr":
+				if i+1 < len(cmd) {
+					cidr = cmd[i+1]
+					i++
+				}
+			case "--iface", "--interface":
+				if i+1 < len(cmd) {
+					iface = cmd[i+1]
+					i++
+				}
+			case "--vlan-aware":
+				vlanAware = true
+			case "--dhcp":
+				dhcp = true
+			case "--no-autostart":
+				autostart = false
+			}
+		}
+
+		payload := map[string]any{
+			"name":       name,
+			"kind":       kind,
+			"cidr":       cidr,
+			"interface":  iface,
+			"vlan_aware": vlanAware,
+			"dhcp":       dhcp,
+			"autostart":  autostart,
+		}
+		bodyBytes, _ := json.Marshal(payload)
+		res, err := c.post("/api/networks", bodyBytes)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(res)
+		}
+		fmt.Printf("created network %s (kind=%s, vlan_aware=%v)\n", name, kind, vlanAware)
+		return nil
 
 	case "start", "stop":
 		if len(cmd) < 3 {
@@ -1268,7 +1407,7 @@ func runNetworks(c *client, cmd []string) error {
 
 func runSettings(c *client, cmd []string) error {
 	if len(cmd) < 2 {
-		return fmt.Errorf("settings requires a subcommand (list|get|set)")
+		return fmt.Errorf("settings requires a subcommand (list|get|set|reboot)")
 	}
 	switch cmd[1] {
 	case "list":
@@ -1337,8 +1476,66 @@ func runSettings(c *client, cmd []string) error {
 		}
 		fmt.Printf("setting %s = %v updated successfully\n", key, val)
 		return nil
+
+	case "reboot":
+		if _, err := c.post("/api/host/reboot", nil); err != nil {
+			return err
+		}
+		fmt.Println("host reboot initiated")
+		return nil
 	}
 	return fmt.Errorf("unknown settings subcommand %q", cmd[1])
+}
+
+func runUpdates(c *client, cmd []string) error {
+	if len(cmd) < 2 {
+		return fmt.Errorf("updates requires a subcommand (list|refresh|upgrade)")
+	}
+	switch cmd[1] {
+	case "list":
+		out, err := c.get("/api/host/updates")
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(out)
+		}
+		var res struct {
+			Total          int  `json:"total"`
+			SecurityCount  int  `json:"security_count"`
+			RebootRequired bool `json:"reboot_required"`
+		}
+		_ = json.Unmarshal(out, &res)
+		fmt.Printf("updates=%d security=%d reboot_required=%v\n", res.Total, res.SecurityCount, res.RebootRequired)
+		return nil
+
+	case "refresh":
+		if _, err := c.post("/api/host/updates/refresh", nil); err != nil {
+			return err
+		}
+		fmt.Println("repositories refreshed")
+		return nil
+
+	case "upgrade":
+		var body any
+		if len(cmd) > 2 {
+			body = map[string]any{"packages": cmd[2:]}
+		}
+		out, err := c.post("/api/host/updates/upgrade", body)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(out)
+		}
+		var job struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(out, &job)
+		fmt.Printf("upgrade started (job %s)\n", job.ID)
+		return nil
+	}
+	return fmt.Errorf("unknown updates subcommand %q", cmd[1])
 }
 
 func runAudit(c *client, cmd []string) error {
@@ -1415,6 +1612,37 @@ func runUsers(c *client, cmd []string) error {
 		fmt.Printf("user %s created ok\n", cmd[2])
 		return nil
 
+	case "update":
+		if len(cmd) < 3 {
+			return fmt.Errorf("users update requires <username> [--password <p>] [--role <r>] [--email <e>] [--active <bool>]")
+		}
+		flags, _ := parseFlags(cmd[3:])
+		body := map[string]any{}
+		if v := flags["password"]; v != "" {
+			body["password"] = v
+		}
+		if v := flags["role"]; v != "" {
+			body["role"] = v
+		}
+		if v := flags["email"]; v != "" {
+			body["email"] = v
+		}
+		if v := flags["active"]; v == "true" || v == "false" {
+			body["active"] = v == "true"
+		}
+		if len(body) == 0 {
+			return fmt.Errorf("users update requires at least one of --password, --role, --email, --active")
+		}
+		out, err := c.put("/api/users/"+url.PathEscape(cmd[2]), body)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(out)
+		}
+		fmt.Printf("user %s updated ok\n", cmd[2])
+		return nil
+
 	case "delete":
 		if len(cmd) < 3 {
 			return fmt.Errorf("users delete requires a username")
@@ -1434,7 +1662,7 @@ func runUsers(c *client, cmd []string) error {
 // so cmd[0] is the subcommand.
 func runHostDisks(c *client, cmd []string) error {
 	if len(cmd) < 1 {
-		return fmt.Errorf("disks requires a subcommand (list|filesystems|wipe|init)")
+		return fmt.Errorf("disks requires a subcommand (list|filesystems|wipe|init|unmount)")
 	}
 	switch cmd[0] {
 	case "list":
@@ -1567,6 +1795,37 @@ func runHostDisks(c *client, cmd []string) error {
 			return printRawJSON(out)
 		}
 		fmt.Printf("disk %s wiped\n", disk)
+		return nil
+
+	case "unmount", "umount":
+		flags, pos := parseFlags(cmd[1:])
+		target := ""
+		if len(pos) > 0 {
+			target = pos[0]
+		}
+		if target == "" {
+			target = flags["path"]
+		}
+		if target == "" {
+			target = flags["mount"]
+		}
+		if target == "" {
+			return fmt.Errorf("disks unmount requires a disk path or mount point: webkvm-cli disks unmount <device|mount_point>")
+		}
+		body := map[string]string{}
+		if strings.HasPrefix(target, "/dev/") {
+			body["path"] = target
+		} else {
+			body["mount_point"] = target
+		}
+		out, err := c.post("/api/host/disks/unmount", body)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(out)
+		}
+		fmt.Printf("unmounted: %s\n", target)
 		return nil
 
 	case "init":
@@ -1765,7 +2024,7 @@ func runTokens(c *client, cmd []string) error {
 
 func runBackup(c *client, cmd []string) error {
 	if len(cmd) < 2 {
-		return fmt.Errorf("backup requires a subcommand (targets|run|jobs|schedules)")
+		return fmt.Errorf("backup requires a subcommand (targets|run|prune|jobs|schedules)")
 	}
 	switch cmd[1] {
 	case "targets":
@@ -1797,6 +2056,22 @@ func runBackup(c *client, cmd []string) error {
 			return printRawJSON(out)
 		}
 		fmt.Println("backup job triggered")
+		return nil
+
+	case "prune":
+		if len(cmd) < 3 {
+			return fmt.Errorf("backup prune requires target name/ID")
+		}
+		out, err := c.post("/api/backup/targets/"+cmd[2]+"/prune", nil)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(out)
+		}
+		var res map[string]any
+		_ = json.Unmarshal(out, &res)
+		fmt.Printf("Retention applied on %s: %v old runs removed.\n", cmd[2], res["removed"])
 		return nil
 
 	case "jobs":
