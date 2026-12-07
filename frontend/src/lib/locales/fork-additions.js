@@ -30,6 +30,8 @@ export const forkAdditions = {
         snapRevertConfirmTitle: 'Revert to snapshot?',
     },
     vmDetail: {
+      deleteSnapshotDesc:
+        'The snapshot will be deleted. Snapshots created after it are kept. Cannot be undone.',
         keepMAC: 'Keep MAC addresses (full clone)',
         keepMACHint: 'The original and the clone must never run at the same time with identical MACs.',
         currentIso: 'Current: {name}',
@@ -98,6 +100,8 @@ export const forkAdditions = {
         snapRevertConfirmTitle: '¿Revertir a la instantánea?',
     },
     vmDetail: {
+      deleteSnapshotDesc:
+        'La instantánea se borrará. Las instantáneas creadas después se conservan. No se puede deshacer.',
         keepMAC: 'Conservar direcciones MAC (clon completo)',
         keepMACHint: 'El original y el clon no deben ejecutarse nunca a la vez con las mismas MAC.',
         currentIso: 'Actual: {name}',
@@ -168,6 +172,8 @@ export const forkAdditions = {
         snapRevertConfirmTitle: '¿Revertir a la instantània?',
     },
     vmDetail: {
+      deleteSnapshotDesc:
+        "La instantània s'esborrarà. Les instantànies creades després es conserven. No es pot desfer.",
         keepMAC: "Conservar adreces MAC (clon complet)",
         keepMACHint: "L'original i el clon mai s'han d'executar alhora amb les mateixes MAC.",
         currentIso: 'Actual: {name}',
