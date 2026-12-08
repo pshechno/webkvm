@@ -530,6 +530,11 @@ export const api = {
   // node/hv: owning node of the VM; hv=incus keeps an Incus member's
   // instance on the Incus handlers (without it the backend takes the
   // libvirt/SSH path for that node name).
+  // Raw domain XML (admin): the persistent (inactive) definition and its
+  // redefine. Errors carry libvirt's own text so the editor can show it.
+  getVMXml: (vmId, node, hv) => request(`/vms/${vmId}/xml${nodeQuery(node, hv)}`),
+  setVMXml: (vmId, xml, node, hv) =>
+    request(`/vms/${vmId}/xml${nodeQuery(node, hv)}`, { method: 'PUT', body: xml }),
   listSnapshots: (vmId, node, hv) => request(`/vms/${vmId}/snapshots${nodeQuery(node, hv)}`),
   createSnapshot: (vmId, data, node, hv) =>
     request(`/vms/${vmId}/snapshots${nodeQuery(node, hv)}`, {
@@ -1353,6 +1358,12 @@ export const api = {
     request(`/settings/jail/custom/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setSettings: (values) =>
     request('/settings', { method: 'PUT', body: JSON.stringify({ values }) }),
+  // Raw config editor: the full config.json as JSON. Secrets come back
+  // masked; a submitted mask never overwrites the stored secret. The body
+  // of putSettingsRaw is the values object itself, not wrapped in {values}.
+  getSettingsRaw: () => request('/settings/raw'),
+  putSettingsRaw: (values) =>
+    request('/settings/raw', { method: 'PUT', body: JSON.stringify(values) }),
   resetSettings: () => request('/settings/reset', { method: 'POST' }),
   getNotifyConfig: () => request('/notify/config'),
   updateNotifyConfig: (body) =>

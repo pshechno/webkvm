@@ -570,6 +570,10 @@ func NewRouter(
 		r.Get("/", h.GetSettings)
 		r.Put("/", h.SetSettings)
 		r.Post("/reset", h.ResetSettings)
+		// Raw editor: read/patch the whole config.json as JSON. Same admin
+		// gate as the rest of /api/settings; secrets masked, masks skipped.
+		r.Get("/raw", h.GetSettingsRaw)
+		r.Put("/raw", h.PutSettingsRaw)
 		r.Post("/apply-live", h.ApplyLiveSettings)
 		r.Get("/jail", h.ListJailedIPs)
 		r.Post("/jail/ban", h.ManualBanIP)

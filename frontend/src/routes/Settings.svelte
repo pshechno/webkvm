@@ -26,6 +26,7 @@
   import SecurityJailTab from '$lib/components/SecurityJailTab.svelte';
   import HardwareVfioTab from '$lib/components/HardwareVfioTab.svelte';
   import HostUpdatesTab from '$lib/components/HostUpdatesTab.svelte';
+  import SettingsRawTab from '$lib/components/SettingsRawTab.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import { Skeleton } from '$lib/components/ui/skeleton';
   import { t } from '../lib/i18n.svelte.js';
@@ -33,6 +34,9 @@
   let schema = $state(null);
   let values = $state({});
   let pendingRestart = $state([]);
+  // Recovery notes from config.json (corrupt file renamed aside, invalid
+  // values reset to defaults, unknown keys ignored). Empty on a healthy file.
+  let problems = $state([]);
   let editing = $state({});
   let errors = $state({});
   let loading = $state(true);
@@ -96,6 +100,7 @@
       schema = s.schema;
       values = g.values;
       pendingRestart = g.pending_restart || [];
+      problems = g.problems || [];
     } catch (err) {
       toast.error(t('settings.loadError', { error: err.message }));
     } finally {
@@ -227,6 +232,18 @@
     }
   }
 
+  // Re-read the store (used after a raw-config save in the Raw tab).
+  async function reloadSettings() {
+    try {
+      const g = await api.getSettings();
+      values = g.values;
+      pendingRestart = g.pending_restart || [];
+      problems = g.problems || [];
+    } catch {
+      /* the tab already surfaced the error through its own toast */
+    }
+  }
+
   async function applyAndRestart() {
     if (pendingRestart.length === 0) return;
     restarting = true;
@@ -259,6 +276,7 @@
     { name: 'jail', label: t('settings.securityJail') },
     { name: 'hardware', label: t('settings.hardwareVfio') },
     { name: 'updates', label: t('settings.hostUpdates') },
+    { name: 'raw', label: t('settings.rawTab') },
   ]);
 </script>
 
@@ -272,7 +290,13 @@
         <Button onclick={save} disabled={saving}>
           {saving ? t('settings.saving') : t('settings.saveChanges')}
         </Button>
-      {:else if activeTab !== 'notifications' && activeTab !== 'snippets' && activeTab !== 'jail' && activeTab !== 'hardware' && activeTab !== 'updates'}
+      {:else if
+        activeTab !== 'notifications' &&
+        activeTab !== 'snippets' &&
+        activeTab !== 'jail' &&
+        activeTab !== 'hardware' &&
+        activeTab !== 'updates' &&
+        activeTab !== 'raw'}
         <Button variant="outline" onclick={() => (confirmingReset = true)} disabled={loading}>
           {t('settings.resetAll')}
         </Button>
@@ -337,6 +361,23 @@
       </div>
     {/if}
 
+    {#if problems.length > 0}
+      <div class="mb-4 border border-warning/40 bg-warning/10 rounded-lg p-4">
+        <p class="text-sm font-medium">{t('settings.problemsTitle')}</p>
+        <ul class="mt-2 space-y-1">
+          {#each problems as p (p.kind + ':' + (p.key || p.file || ''))}
+            <li class="text-xs text-muted-foreground font-mono break-all">
+              {p.key || p.file || p.kind}
+              — {p.message}
+            </li>
+          {/each}
+        </ul>
+        {#if problems.some((p) => p.kind === 'parse')}
+          <p class="text-xs text-muted-foreground mt-2">{t('settings.problemsCorruptNote')}</p>
+        {/if}
+      </div>
+    {/if}
+
     <div class="grid grid-cols-1 md:grid-cols-4 gap-6 items-start">
       <nav
         class="flex flex-row md:flex-col gap-1 overflow-x-auto pb-2 md:pb-0 border-b md:border-b-0 md:border-r border-border md:pr-4"
@@ -365,6 +406,8 @@
           <HardwareVfioTab />
         {:else if activeTab === 'updates'}
           <HostUpdatesTab />
+        {:else if activeTab === 'raw'}
+          <SettingsRawTab onsaved={reloadSettings} />
         {:else}
           <SettingsTab fields={activeFields} {values} {editing} {errors} onChange={setEdit} />
           {#if activeTab === 'metrics'}

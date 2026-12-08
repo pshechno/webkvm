@@ -16,6 +16,11 @@ type SettingsSchemaResponse struct {
 type SettingsGetResponse struct {
 	Values         map[string]interface{} `json:"values"`
 	PendingRestart []string               `json:"pending_restart"`
+	// Problems lists recovery actions taken on config.json (corrupt file
+	// renamed aside, invalid values reset to defaults, unknown keys
+	// ignored). Empty on a healthy file. Messages never contain secret
+	// values.
+	Problems []configstore.Problem `json:"problems,omitempty"`
 }
 
 // SettingsSetRequest is the PUT /api/settings request body.
@@ -55,6 +60,7 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	jsonResp(w, http.StatusOK, SettingsGetResponse{
 		Values:         h.settings.Snapshot(),
 		PendingRestart: h.settings.PendingRestart(),
+		Problems:       h.settings.Problems(),
 	})
 }
 

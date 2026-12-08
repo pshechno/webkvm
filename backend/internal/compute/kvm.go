@@ -496,6 +496,13 @@ func (b *KVMBackend) GetDomainIP(id string) string { return b.lv.GetDomainIP(id)
 func (b *KVMBackend) GetDomainXML(id string) (string, error) {
 	return b.lv.GetDomainXML(id)
 }
+func (b *KVMBackend) GetDomainXMLInactive(id string) (string, error) {
+	return b.lv.GetDomainXMLInactive(id)
+}
+func (b *KVMBackend) SetDomainXML(id, xml string) error {
+	_, err := b.lv.RedefineDomainXML(id, xml)
+	return err
+}
 func (b *KVMBackend) GuestGetClipboard(id string) (string, error) {
 	return b.lv.GuestGetClipboard(id)
 }

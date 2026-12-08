@@ -72,6 +72,44 @@ func (c *Connector) GetDomainXML(id string) (string, error) {
 	return dom.GetXMLDesc(0)
 }
 
+// GetDomainXMLInactive returns the persistent (shut-off) definition of a
+// domain — the XML an editor should show and redefine from, without the
+// runtime state (current memory, inserted media, vcpu pinning of the
+// running guest) that GetXMLDesc(0) folds in.
+func (c *Connector) GetDomainXMLInactive(id string) (string, error) {
+	if err := c.ensureConnected(); err != nil {
+		return "", err
+	}
+	dom, err := c.lookupDomain(id)
+	if err != nil {
+		return "", err
+	}
+	defer dom.Free()
+	return dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
+}
+
+// RedefineDomainXML replaces the persistent definition of an EXISTING
+// domain with raw XML. It is the seam behind the admin XML editor: a
+// redefine of a known domain (same name/UUID), never an import of a new
+// one. TrustedDomain policy is deliberate — the route is admin-only and
+// SanitizeDomainXML would strip legitimate admin options. Ownership,
+// volumes.json and pool metadata are untouched (no new disks are created
+// by a define). Returns the resulting inactive XML so the caller can show
+// what libvirt actually accepted.
+func (c *Connector) RedefineDomainXML(id, xmlStr string) (string, error) {
+	if err := c.ensureConnected(); err != nil {
+		return "", err
+	}
+	if _, err := c.lookupDomain(id); err != nil {
+		return "", err
+	}
+	nd, err := c.defineDomain(xmlStr, TrustedDomain)
+	if err != nil {
+		return "", err
+	}
+	defer nd.Free()
+	return nd.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
+}
 // diskTargets returns the primary disk target and the optical targets that
 // must not collide with it on the SATA bus.
 func diskTargets(diskBus string) (disk, iso, virtioISO string) {

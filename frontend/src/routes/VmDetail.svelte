@@ -40,6 +40,7 @@
   import VmSnapshotsTab from '$lib/components/vm-detail/VmSnapshotsTab.svelte';
   import VmGuestTab from '$lib/components/vm-detail/VmGuestTab.svelte';
   import VmCloudInitTab from '$lib/components/vm-detail/VmCloudInitTab.svelte';
+  import VmXmlTab from '$lib/components/vm-detail/VmXmlTab.svelte';
   import VmOverviewCard from '$lib/components/vm-detail/VmOverviewCard.svelte';
   import VmHardwareTab from '$lib/components/vm-detail/VmHardwareTab.svelte';
   import VmDisksCard from '$lib/components/vm-detail/VmDisksCard.svelte';
@@ -373,6 +374,8 @@
       { id: 'history', label: t('vmDetail.history') },
       { id: 'alerts', label: t('vmDetail.alerts') },
       !isContainerVm ? { id: 'snaps', label: t('vmDetail.snapshots') } : null,
+      // Raw domain XML: admin only. Containers (Incus) have no libvirt XML.
+      auth.role === 'admin' && !isContainerVm ? { id: 'xml', label: t('vmDetail.xmlTab') } : null,
     ].filter(Boolean)
   );
 
@@ -2176,6 +2179,20 @@
             <VmAlertsTab {vmId} />
           {/if}
         </div>
+        {#if auth.role === 'admin' && !isContainerVm}
+          <div
+            id="tab-panel-xml"
+            role="tabpanel"
+            aria-labelledby="tab-xml"
+            class={activeSection === 'xml' ? '' : 'hidden'}
+          >
+            {#if tabBlocked('xml')}
+              <RemoteUnsupportedNotice node={registryNode} nodeName={vm?.node} />
+            {:else}
+              <VmXmlTab {vmId} />
+            {/if}
+          </div>
+        {/if}
       </div>
 
       <!-- Sidebar -->

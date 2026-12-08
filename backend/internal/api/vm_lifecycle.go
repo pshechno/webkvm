@@ -47,6 +47,34 @@ func humanizeStartError(err error) string {
 		return fmt.Sprintf("Cannot start VM: %s. The destination hypervisor does not support the machine type in the VM definition. Re-import the VM from a host with a compatible qemu version.", msg)
 	case strings.Contains(msg, "Cannot find 'efi' firmware"):
 		return "Cannot start VM: OVMF/EFI firmware is not installed on this host. Install the ovmf package (e.g. apt install ovmf) and try again."
+
+	// --- Actionable patterns for the XML editor era (2026-12) ----------
+	//
+	// Everything below keeps the existing style: one-line diagnosis plus
+	// a concrete next step. Patterns are matched case-insensitively
+	// against the raw libvirt error blob; the more specific cases come
+	// first. The XML tab is the escape hatch when the structured editor
+	// cannot express the fix.
+	case strings.Contains(strings.ToLower(msg), "not well-formed") || strings.Contains(strings.ToLower(msg), "invalid xml"):
+		return "Cannot start VM: the domain definition contains invalid XML. Open the XML tab in the VM detail page (or DATA_DIR-side virsh dumpxml), fix the reported line and re-define: " + msg
+	case strings.Contains(strings.ToLower(msg), "unsupported configuration"):
+		return fmt.Sprintf("Cannot start VM: the hypervisor rejected the configuration. Common causes: a device or machine feature this qemu build does not support, or an option only valid for another domain type. Review the last change (or the XML tab) and remove the unsupported part. Detail: %s", msg)
+	case strings.Contains(strings.ToLower(msg), "permission denied"):
+		return fmt.Sprintf("Cannot start VM: access to a file or device was denied. Check ownership/permissions of the disk/ISO paths (libvirt runs qemu as its own user) and, if AppArmor is active, whether the profile allows the path. Detail: %s", msg)
+	case strings.Contains(strings.ToLower(msg), "could not read") || strings.Contains(strings.ToLower(msg), "no such file or directory"):
+		return fmt.Sprintf("Cannot start VM: a file referenced by the VM definition is missing or unreadable. Check that the disk/ISO path exists on this host, or edit the VM (or the XML tab) to point at a valid file. Detail: %s", msg)
+	case strings.Contains(strings.ToLower(msg), "failed to find socket") || strings.Contains(strings.ToLower(msg), "emulator"):
+		return fmt.Sprintf("Cannot start VM: the emulator referenced by the VM definition is not usable on this host. Install the matching qemu-system package or switch the VM to an emulator this host provides (hardware settings, or the XML tab). Detail: %s", msg)
+	case strings.Contains(strings.ToLower(msg), "iommu") || strings.Contains(strings.ToLower(msg), "does not exist") && strings.Contains(strings.ToLower(msg), "pci"):
+		return "Cannot start VM: a PCI host device is not available for passthrough on this host. Verify IOMMU is enabled in the kernel command line (intel_iommu=on / amd_iommu=on) and that the device still exists and is not bound to another driver."
+	case strings.Contains(strings.ToLower(msg), "usb device could not be found") || (strings.Contains(strings.ToLower(msg), "usb") && strings.Contains(strings.ToLower(msg), "does not exist")):
+		return "Cannot start VM: a USB device attached to the VM is not connected to the host. Replug the device or remove it from the VM's USB devices."
+	case strings.Contains(strings.ToLower(msg), "duplicate mac") || strings.Contains(strings.ToLower(msg), "mac address") && strings.Contains(strings.ToLower(msg), "in use"):
+		return "Cannot start VM: the network interface uses a MAC address already in use by another domain. Change the MAC in the VM's network settings (or the XML tab)."
+	case strings.Contains(strings.ToLower(msg), "already exists") && (strings.Contains(strings.ToLower(msg), "domain") || strings.Contains(strings.ToLower(msg), "uuid")):
+		return "Cannot start VM: the definition conflicts with another domain carrying the same name or UUID. This usually means a clone/import used a non-unique UUID; change it in the XML tab or re-create the conflicting VM."
+	case strings.Contains(strings.ToLower(msg), "unable to find any master var store") || strings.Contains(strings.ToLower(msg), "nvram"):
+		return "Cannot start VM: the UEFI NVRAM template for this firmware is missing. Install/complete the ovmf package or switch the VM firmware to BIOS (hardware settings, or the XML tab)."
 	}
 	return msg
 }

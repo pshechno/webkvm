@@ -502,6 +502,12 @@ type Backend interface {
 	GetSPICEInfo(id string) (GraphicsInfo, error)
 	GetDomainIP(id string) string
 	GetDomainXML(id string) (string, error)
+	// GetDomainXMLInactive returns the persistent (inactive) definition,
+	// the one the admin XML editor shows and redefines from (KVM only).
+	GetDomainXMLInactive(id string) (string, error)
+	// SetDomainXML redefines an EXISTING domain from raw XML (admin XML
+	// editor; same name/UUID, no new disks, metadata untouched).
+	SetDomainXML(id, xml string) error
 	GuestGetClipboard(id string) (string, error)
 	GuestSetClipboard(id, text string) error
 	GetGuestInfo(id string) (GuestInfo, error)

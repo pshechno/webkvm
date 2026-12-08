@@ -207,6 +207,16 @@ func main() {
 		logger.Error("configstore_init_failed", "err", err)
 		os.Exit(1)
 	}
+	// A corrupt or partially invalid config.json no longer kills the
+	// server: the store renamed the file aside (parse) or reset the bad
+	// keys to their defaults (invalid) and started anyway. Surface what
+	// was done so the operator sees it in the journal and in Settings.
+	if probs := settingsStore.Problems(); len(probs) > 0 {
+		logger.Warn("configstore_init_recovered", "problems", len(probs), "path", settingsStore.Path())
+		for _, p := range probs {
+			logger.Warn("configstore_problem", "kind", p.Kind, "key", p.Key, "file", p.File, "msg", p.Message)
+		}
+	}
 	logger.Info("configstore_loaded", "path", settingsStore.Path(), "pending_restart", settingsStore.PendingRestart())
 
 	// SEG-2: the audit log, request log and jail must resolve the client IP

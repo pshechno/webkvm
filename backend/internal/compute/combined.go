@@ -309,6 +309,12 @@ func (c *Combined) GetDomainIP(id string) string { return c.route(id).GetDomainI
 func (c *Combined) GetDomainXML(id string) (string, error) {
 	return c.route(id).GetDomainXML(id)
 }
+func (c *Combined) GetDomainXMLInactive(id string) (string, error) {
+	return c.route(id).GetDomainXMLInactive(id)
+}
+func (c *Combined) SetDomainXML(id, xml string) error {
+	return c.route(id).SetDomainXML(id, xml)
+}
 func (c *Combined) GuestGetClipboard(id string) (string, error) {
 	return c.route(id).GuestGetClipboard(id)
 }

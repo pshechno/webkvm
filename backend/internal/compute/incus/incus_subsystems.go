@@ -483,6 +483,10 @@ func (b *IncusBackend) GetDomainIP(id string) string { return "" }
 func (b *IncusBackend) GetDomainXML(id string) (string, error) {
 	return "", compute.ErrNotImplemented
 }
+func (b *IncusBackend) GetDomainXMLInactive(id string) (string, error) {
+	return "", compute.ErrNotImplemented
+}
+func (b *IncusBackend) SetDomainXML(id, xml string) error { return compute.ErrNotImplemented }
 func (b *IncusBackend) GuestGetClipboard(id string) (string, error) {
 	return "", compute.ErrNotImplemented
 }

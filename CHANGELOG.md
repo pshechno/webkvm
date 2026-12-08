@@ -12,6 +12,12 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
 
 ## [Unreleased]
 
+- A corrupt `config.json` no longer kills the server on startup: the broken file is renamed aside (`config.json.corrupt-<timestamp>`), defaults are loaded and the action is surfaced as a warning banner in Settings and in the journal. Values that fail schema validation (wrong type, out of range, rejected by a semantic validator) are reset to their default and reported per key; unknown keys are kept in the file and reported as ignored. Secret values are never included in the reports.
+- New admin **Raw config** tab in Settings (`GET/PUT /api/settings/raw`): the whole configuration file as monospaced JSON, with secrets masked and a submitted mask never overwriting the stored secret. Validation is all-or-nothing — a rejected save returns the full list of problems and persists nothing; unknown keys survive round-trips. Saves are audited as `settings.raw_save`.
+- New admin **XML** tab in the VM detail page (`GET/PUT /api/vms/{id}/xml`): shows the persistent (inactive) libvirt definition and redefines the domain from edited XML. Malformed XML and libvirt define errors are shown verbatim so the operator sees immediately what is wrong. It is a redefine of the same domain: ownership, volumes.json and pool metadata are untouched. Audited as `vm.xml_define`; served on remote nodes (class A).
+- Startup errors are more actionable: `humanizeStartError` now recognises invalid XML, unsupported configuration, permission denied, missing files, unusable emulator, IOMMU/PCI and USB passthrough misses, duplicate MAC/UUID conflicts and missing NVRAM templates, each with a concrete next step.
+
+
 - New setting **Storage → External ISO directories** (`storage.iso_dirs`): absolute host directories scanned for `.iso`/`.img` files alongside the ISO pool. Files stay where they are and are attached in place by absolute path, so replacing a file with a same-named one takes effect on the next attach. External entries are marked in the ISO list, cannot be deleted or renamed through WebKVM, and non-admins may attach them because the directories join the media confinement roots (riding on the ISO pool permission). Unreadable directories are skipped with a warning. Docker installs need the directories bind-mounted into the container.
 
 ## [0.1.18] — 2026-12-07

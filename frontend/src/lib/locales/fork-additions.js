@@ -39,6 +39,15 @@ export const forkAdditions = {
         noIsoAttached: 'No ISO attached',
         bootDiskOption: 'Disk ({dev})',
         bootBadge: 'Boot',
+        xmlTab: 'XML',
+        xmlEdit: 'Edit XML',
+        xmlSave: 'Save XML',
+        xmlCancel: 'Cancel',
+        xmlRefresh: 'Refresh',
+        xmlCopy: 'Copy',
+        xmlSaved: 'Domain redefined from the edited XML.',
+        xmlEditHint:
+          'Save redefines the VM from this XML; libvirt errors are shown verbatim. Metadata, ownership and disks are untouched.',
     },
     storage: {
         addIsoCatalog: 'Add ISO catalog',
@@ -52,6 +61,19 @@ export const forkAdditions = {
     },
     settings: {
         field_storage_iso_dirs: 'External ISO directories',
+        rawTab: 'Raw config',
+        rawHint:
+          'The whole configuration file as JSON. Secrets are masked; submitting the mask leaves the stored secret untouched. Unknown keys are kept. Validation is all-or-nothing: nothing is saved while any value is rejected.',
+        rawSave: 'Save',
+        rawReload: 'Reload',
+        rawSaved: 'Raw configuration saved.',
+        rawLoadFailed: 'Could not load the raw configuration: {error}',
+        rawRejected: 'The configuration was rejected — nothing was saved.',
+        rawMustBeObject: 'The raw configuration must be a JSON object.',
+        rawProblemsTitle: 'Configuration problems',
+        problemsTitle: 'Configuration problems',
+        problemsCorruptNote:
+          'The original file was kept next to config.json (config.json.corrupt-…). Fix it, delete it, or edit the values above.',
     },
     errors: {
         networkUnreachable: "Can't reach the server. Check your connection and try again.",
@@ -116,6 +138,15 @@ export const forkAdditions = {
         noIsoAttached: 'Sin ISO conectada',
         bootDiskOption: 'Disco ({dev})',
         bootBadge: 'Arranque',
+        xmlTab: 'XML',
+        xmlEdit: 'Editar XML',
+        xmlSave: 'Guardar XML',
+        xmlCancel: 'Cancelar',
+        xmlRefresh: 'Actualizar',
+        xmlCopy: 'Copiar',
+        xmlSaved: 'Dominio redefinido desde el XML editado.',
+        xmlEditHint:
+          'Guardar redefine la VM desde este XML; los errores de libvirt se muestran tal cual. Metadatos, propiedad y discos no se tocan.',
     },
     storage: {
         addIsoCatalog: 'Añadir catálogo ISO',
@@ -130,6 +161,19 @@ export const forkAdditions = {
     },
     settings: {
         field_storage_iso_dirs: 'Directorios externos de ISO',
+        rawTab: 'Configuración en bruto',
+        rawHint:
+          'El archivo de configuración completo como JSON. Los secretos van enmascarados; enviar la máscara deja el secreto guardado intacto. Las claves desconocidas se conservan. La validación es todo-o-nada: no se guarda nada mientras algún valor sea rechazado.',
+        rawSave: 'Guardar',
+        rawReload: 'Recargar',
+        rawSaved: 'Configuración en bruto guardada.',
+        rawLoadFailed: 'No se pudo cargar la configuración en bruto: {error}',
+        rawRejected: 'La configuración fue rechazada — no se guardó nada.',
+        rawMustBeObject: 'La configuración en bruto debe ser un objeto JSON.',
+        rawProblemsTitle: 'Problemas de configuración',
+        problemsTitle: 'Problemas de configuración',
+        problemsCorruptNote:
+          'El archivo original se conservó junto a config.json (config.json.corrupt-…). Arréglalo, elimínalo o edita los valores de arriba.',
     },
     errors: {
         networkUnreachable: 'No se puede conectar con el servidor. Comprueba la conexión e inténtalo de nuevo.',
@@ -195,6 +239,15 @@ export const forkAdditions = {
         noIsoAttached: 'Sense ISO connectada',
         bootDiskOption: 'Disc ({dev})',
         bootBadge: 'Arrencada',
+        xmlTab: 'XML',
+        xmlEdit: 'Edita el XML',
+        xmlSave: 'Desa el XML',
+        xmlCancel: 'Cancel·la',
+        xmlRefresh: 'Actualitza',
+        xmlCopy: 'Copia',
+        xmlSaved: 'Domini redefinit des del XML editat.',
+        xmlEditHint:
+          "Desar redefineix la MV des d'aquest XML; els errors de libvirt es mostren tal qual. Metadades, propietat i discs no es toquen.",
     },
     storage: {
         addIsoCatalog: 'Afegeix catàleg ISO',
@@ -208,6 +261,19 @@ export const forkAdditions = {
     },
     settings: {
         field_storage_iso_dirs: 'Directoris externs d’ISO',
+        rawTab: 'Configuració en brut',
+        rawHint:
+          'El fitxer de configuració complet com a JSON. Els secrets van emmascarats; enviar la màscara deixa el secret desat intacte. Les claus desconegudes es conserven. La validació és tot-o-res: no es desa res mentre algun valor sigui rebutjat.',
+        rawSave: 'Desa',
+        rawReload: 'Recarrega',
+        rawSaved: 'Configuració en brut desada.',
+        rawLoadFailed: 'No s’ha pogut carregar la configuració en brut: {error}',
+        rawRejected: 'La configuració ha estat rebutjada — no s’ha desat res.',
+        rawMustBeObject: 'La configuració en brut ha de ser un objecte JSON.',
+        rawProblemsTitle: 'Problemes de configuració',
+        problemsTitle: 'Problemes de configuració',
+        problemsCorruptNote:
+          'El fitxer original es va conservar al costat de config.json (config.json.corrupt-…). Arregla’l, elimina’l o edita els valors de dalt.',
     },
     errors: {
         networkUnreachable: 'No es pot connectar amb el servidor. Comprova la connexió i torna-ho a provar.',

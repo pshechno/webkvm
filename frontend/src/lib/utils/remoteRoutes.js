@@ -27,6 +27,7 @@ export const remoteTabs = {
   history: 'none', // metrics/history: L in V1
   alerts: 'none', // alert rules: L
   snaps: 'full',
+  xml: 'full', // GET/PUT /xml: class A (dumpxml + define through the node)
 };
 
 // Per-VM reads the detail page would issue on every load that are class L

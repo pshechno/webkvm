@@ -159,6 +159,15 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 		r.Delete("/pci/{address}", h.DetachPCIDevice)
 	})
 
+	// Raw domain XML: view the persistent definition and redefine the
+	// domain from edited XML. Admin only, deliberately TrustedDomain in
+	// the libvirt layer (SanitizeDomainXML would strip admin options).
+	r.Group(func(r chi.Router) {
+		r.Use(auth.RequireRole(modelsRoleAdmin()))
+		r.Get("/xml", h.GetVMXML)
+		r.Put("/xml", h.PutVMXML)
+	})
+
 	// 9p shared folders: admin only, VM must be shut off.
 	r.Group(func(r chi.Router) {
 		r.Use(auth.RequireRole(modelsRoleAdmin()))
@@ -269,6 +278,8 @@ var vmRouteClasses = map[string]routeClass{
 	"DELETE /usb/{vendorId}/{productId}": classA,
 	"POST /pci":                          classL, // safety checks read the local /sys
 	"DELETE /pci/{address}":              classL,
+	"GET /xml":                           classA, // dumpxml through the node's connector
+	"PUT /xml":                           classA, // define through the node's connector
 	"POST /shared-folders":               classB, // path checked against the node's pools
 	"DELETE /shared-folders/{tag}":       classA,
 	"GET /firewall":                      classL,

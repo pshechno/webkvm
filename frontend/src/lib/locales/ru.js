@@ -1288,6 +1288,15 @@ export default {
       isoEjected: 'ISO извлечён',
       bootDiskOption: 'Диск ({dev})',
       bootBadge: 'Загрузка',
+      xmlTab: 'XML',
+      xmlEdit: 'Править XML',
+      xmlSave: 'Сохранить XML',
+      xmlCancel: 'Отмена',
+      xmlRefresh: 'Обновить',
+      xmlCopy: 'Копировать',
+      xmlSaved: 'Домен переопределён из отредактированного XML.',
+      xmlEditHint:
+        '«Сохранить» переопределяет ВМ из этого XML; ошибки libvirt показываются как есть. Метаданные, владение и диски не затрагиваются.',
       ejectIsoOnShutdown: 'Извлекать ISO при выключении',
       ejectIsoOnShutdownHint:
         'Автоматически извлекает ISO из привода cdrom при выключении ВМ.',
@@ -2140,6 +2149,19 @@ export default {
     },
     settings: {
       field_storage_iso_dirs: 'Внешние каталоги ISO',
+      rawTab: 'Конфиг в сыром виде',
+      rawHint:
+        'Весь файл конфигурации в формате JSON. Секреты показываются маской; отправленная маска не перезапишет сохранённый секрет. Неизвестные ключи сохраняются. Валидация «всё или ничего»: пока хотя бы одно значение отвергнуто, ничего не сохраняется.',
+      rawSave: 'Сохранить',
+      rawReload: 'Перезагрузить',
+      rawSaved: 'Конфигурация сохранена.',
+      rawLoadFailed: 'Не удалось загрузить конфигурацию: {error}',
+      rawRejected: 'Конфигурация отвергнута — ничего не сохранено.',
+      rawMustBeObject: 'Конфигурация должна быть JSON-объектом.',
+      rawProblemsTitle: 'Проблемы конфигурации',
+      problemsTitle: 'Проблемы конфигурации',
+      problemsCorruptNote:
+        'Исходный файл сохранён рядом с config.json (config.json.corrupt-…). Исправьте его, удалите или отредактируйте значения выше.',
       field_server_bind_addr: 'Адрес привязки',
       field_server_port: 'Порт',
       field_server_public_host: 'Публичный хост',

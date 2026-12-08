@@ -33,6 +33,10 @@ var bulkUploadPrefixes = []string{
 // 8 MB), which the global 1 MiB cap would otherwise silently override.
 var ownLimitRoutes = []struct{ prefix, suffix string }{
 	{"/api/vms/", "/cover"},
+	// Admin XML editor: a domain descriptor is small, but 1 MiB is an
+	// uncomfortable ceiling for a pasted XML with large PCI hostdev or
+	// metadata blobs. The handler caps itself at 4 MiB (vm_xml.go).
+	{"/api/vms/", "/xml"},
 }
 
 // exemptFromGlobalLimit reports whether path is a route that installs

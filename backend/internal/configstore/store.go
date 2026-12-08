@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,6 +38,32 @@ import (
 // treats it as "unchanged" so an editor round-trip cannot overwrite the real
 // value with the mask.
 const maskedSecret = "********"
+
+// MaskedSecret is the exported view of maskedSecret: the placeholder API
+// consumers submit back for an unchanged secret.
+const MaskedSecret = maskedSecret
+
+// Problem kinds reported by Store.Problems.
+const (
+	// ProblemParse: the whole config.json was not valid JSON; the file was
+	// renamed aside and defaults were loaded.
+	ProblemParse = "parse"
+	// ProblemInvalid: a known key held a value the schema rejects; the key
+	// was reset to its default.
+	ProblemInvalid = "invalid"
+	// ProblemUnknown: the key is not in the schema; kept on disk, ignored.
+	ProblemUnknown = "unknown"
+)
+
+// Problem describes one recovery action taken while loading or validating
+// config.json. Messages are operator-facing and NEVER carry the value of a
+// secret field.
+type Problem struct {
+	Kind    string `json:"kind"`             // parse | invalid | unknown
+	Key     string `json:"key,omitempty"`    // offending key (invalid/unknown)
+	File    string `json:"file,omitempty"`   // renamed corrupt file (parse)
+	Message string `json:"message"`
+}
 
 // FieldType is the wire type the editor uses to render the right input.
 type FieldType string
@@ -115,6 +142,7 @@ type Store struct {
 	path          string
 	values        Set
 	pendingBefore map[string]struct{} // non-hot-reload keys changed since last restart
+	problems      []Problem           // recovery notes from the last load/validate pass
 }
 
 // New loads (or creates) the store at {dataDir}/config.json.
@@ -154,7 +182,7 @@ func (s *Store) load() error {
 	}
 	var f File
 	if err := json.Unmarshal(data, &f); err != nil {
-		return fmt.Errorf("configstore: parse %s: %w", s.path, err)
+		return s.recoverCorrupt(err)
 	}
 	s.values = f.Values
 	if s.values == nil {
@@ -162,8 +190,154 @@ func (s *Store) load() error {
 		// otherwise panic in fillDefaults (assignment to nil map).
 		s.values = Set{}
 	}
+	// Validate every present key against the schema: a hand-edited value
+	// with the wrong type, outside min/max or rejected by a semantic
+	// validator is reset to its default instead of poisoning the whole
+	// process (or dying at startup). Unknown keys are kept on disk.
+	s.validateLoaded()
 	s.fillDefaults()
 	return nil
+}
+
+// recoverCorrupt handles an unparseable config.json: the broken file is
+// renamed aside (config.json.corrupt-<unixts>) so the operator can inspect
+// it, defaults are loaded and persisted, and the store records a Problem
+// instead of failing startup. The server stays up with a healthy UI.
+func (s *Store) recoverCorrupt(parseErr error) error {
+	renamed := fmt.Sprintf("%s.corrupt-%d", s.path, time.Now().Unix())
+	msg := fmt.Sprintf("configuration file was invalid JSON (%v); defaults loaded; original kept at %s", parseErr, renamed)
+	if err := os.Rename(s.path, renamed); err != nil {
+		renamed = ""
+		msg = fmt.Sprintf("configuration file was invalid JSON (%v); defaults loaded (in memory only; the broken file could not be renamed aside: %v)", parseErr, err)
+		slog.Warn("configstore_corrupt_rename_failed", "path", s.path, "err", err.Error())
+	} else {
+		slog.Warn("configstore_corrupt_renamed", "from", s.path, "to", renamed, "err", parseErr.Error())
+	}
+	slog.Warn("configstore_init_recovered", "path", s.path, "msg", "configuration file was invalid JSON; starting on default settings")
+	s.values = s.defaults()
+	s.problems = []Problem{{Kind: ProblemParse, File: renamed, Message: msg}}
+	// Persist the defaults so the file exists again for the raw editor.
+	// If the rename failed we must NOT overwrite the (still broken) file:
+	// it is the operator's evidence. The in-memory defaults still apply.
+	if renamed != "" {
+		if err := s.saveLocked(); err != nil {
+			slog.Warn("configstore_corrupt_resave_failed", "path", s.path, "err", err.Error())
+		}
+	}
+	return nil
+}
+
+// validateLoaded checks every key present in the freshly loaded values
+// against the schema. Keys the schema rejects are reset to their default
+// and recorded as invalid problems; unknown keys are recorded as such and
+// left in place. Caller holds no lock (startup path only).
+func (s *Store) validateLoaded() {
+	s.problems = nil
+	for k, v := range s.values {
+		f, ok := s.schema.ByKey(k)
+		if !ok {
+			s.problems = append(s.problems, Problem{Kind: ProblemUnknown, Key: k,
+				Message: "unknown setting; kept in file but ignored"})
+			continue
+		}
+		if msg := validateValue(f, v); msg != "" {
+			if f.Type == FieldSecret {
+				// Never leak the offending value of a secret.
+				msg = "invalid value for a secret setting (value hidden)"
+			}
+			s.values[k] = f.Default
+			s.problems = append(s.problems, Problem{Kind: ProblemInvalid, Key: k,
+				Message: msg + "; reset to default"})
+		}
+	}
+	sortProblems(s.problems)
+}
+
+func sortProblems(ps []Problem) {
+	sort.Slice(ps, func(i, j int) bool {
+		if ps[i].Kind != ps[j].Kind {
+			return ps[i].Kind < ps[j].Kind
+		}
+		return ps[i].Key < ps[j].Key
+	})
+}
+
+// recomputeProblems revalidates every stored value and refreshes the
+// problem list. Called after a successful write so problems caused by the
+// file's previous contents disappear once the operator has fixed them.
+// Caller must hold the write lock.
+func (s *Store) recomputeProblemsLocked() {
+	s.problems = nil
+	for k, v := range s.values {
+		if f, ok := s.schema.ByKey(k); ok && validateValue(f, v) == "" {
+			continue
+		}
+		if _, ok := s.schema.ByKey(k); !ok {
+			s.problems = append(s.problems, Problem{Kind: ProblemUnknown, Key: k,
+				Message: "unknown setting; kept in file but ignored"})
+			continue
+		}
+		// Values that reached the map through SetMany are already valid;
+		// only defaults (which validate) can sit here otherwise.
+		s.problems = append(s.problems, Problem{Kind: ProblemInvalid, Key: k,
+			Message: "invalid value; reset to default"})
+	}
+	sortProblems(s.problems)
+}
+
+// Problems returns the recovery notes from the last load/validation pass.
+// The slice is a copy; messages never contain secret values.
+func (s *Store) Problems() []Problem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Problem, len(s.problems))
+	copy(out, s.problems)
+	return out
+}
+
+// ValidateRaw checks a batch of raw-editor values against the schema
+// without applying anything. Unknown keys are skipped (they survive the
+// editor round-trip untouched); every known key that fails type/enum/
+// min-max/semantic validation comes back with a human-readable reason.
+// Secret values that fail are reported without echoing the value.
+func (s *Store) ValidateRaw(in Set) map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	failed := map[string]string{}
+	for k, v := range in {
+		f, ok := s.schema.ByKey(k)
+		if !ok {
+			continue
+		}
+		if errStr := validateValue(f, v); errStr != "" {
+			if f.Type == FieldSecret {
+				errStr = "invalid value for a secret setting (value hidden)"
+			}
+			failed[k] = errStr
+		}
+	}
+	return failed
+}
+
+// RawSnapshot returns every stored value including unknown keys, with
+// secret fields masked. Used by the raw config editor: unknown keys must
+// survive an editor round-trip.
+func (s *Store) RawSnapshot() Set {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(Set, len(s.values))
+	for k, v := range s.values {
+		if f, ok := s.schema.ByKey(k); ok && f.Type == FieldSecret {
+			if str, isStr := v.(string); isStr && str != "" {
+				out[k] = maskedSecret
+			} else {
+				out[k] = ""
+			}
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // save writes to disk, locking internally. Used by Load and the public API.
@@ -395,6 +569,7 @@ func (s *Store) SetMany(in Set) (applied []string, failed map[string]string, err
 			s.pendingBefore[k] = struct{}{}
 		}
 	}
+	s.recomputeProblemsLocked()
 	sort.Strings(applied)
 	return applied, nil, nil
 }
@@ -414,6 +589,7 @@ func (s *Store) Reset() error {
 	defer s.mu.Unlock()
 	s.values = s.defaults()
 	s.pendingBefore = map[string]struct{}{}
+	s.recomputeProblemsLocked()
 	return s.saveLocked()
 }
 
