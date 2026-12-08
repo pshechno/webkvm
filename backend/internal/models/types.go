@@ -86,17 +86,20 @@ type VM struct {
 	VideoModel string   `json:"video_model,omitempty"`
 	// Accel3D mirrors <acceleration accel3d='yes'/> on the virtio video
 	// model (3D/virgl). JSON name must match upstream: accel_3d.
-	Accel3D      bool     `json:"accel_3d,omitempty"`
-	AudioModel   string   `json:"audio_model,omitempty"`
-	SerialPort   bool     `json:"serial_port"`
-	GraphicsType string   `json:"graphics_type,omitempty"` // "vnc", "spice", "both"
-	BootOrder    string   `json:"boot_order,omitempty"`
-	Privileged   bool     `json:"privileged"`
-	Nesting      bool     `json:"nesting"`
-	RawIDMap     string   `json:"raw_idmap,omitempty"`
-	GPU          bool     `json:"gpu,omitempty"`
-	Profiles     []string `json:"profiles,omitempty"`
-	IP           string   `json:"ip,omitempty"`
+	Accel3D      bool   `json:"accel_3d,omitempty"`
+	AudioModel   string `json:"audio_model,omitempty"`
+	SerialPort   bool   `json:"serial_port"`
+	GraphicsType string `json:"graphics_type,omitempty"` // "vnc", "spice", "both"
+	BootOrder    string `json:"boot_order,omitempty"`
+	// BootDisk is the target of the disk pinned as boot device via a
+	// per-device <boot order='1'/> (empty = legacy type-based boot_order).
+	BootDisk   string   `json:"boot_disk,omitempty"`
+	Privileged bool     `json:"privileged"`
+	Nesting    bool     `json:"nesting"`
+	RawIDMap   string   `json:"raw_idmap,omitempty"`
+	GPU        bool     `json:"gpu,omitempty"`
+	Profiles   []string `json:"profiles,omitempty"`
+	IP         string   `json:"ip,omitempty"`
 	// IPs lists every IPv4 the instance holds across its NICs (containers
 	// with several interfaces expose one per NIC). IP is the primary.
 	IPs     []string `json:"ips,omitempty"`

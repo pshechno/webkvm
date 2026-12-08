@@ -776,6 +776,10 @@ func (c *Connector) UpdateDomain(id string, req models.UpdateVMRequest) (models.
 		default:
 			return models.VM{}, fmt.Errorf("boot_order must be one of: disk, cdrom, network")
 		}
+		// A per-device <boot order> (SetBootDisk) and the legacy <boot dev>
+		// cannot coexist: strip the per-device orders when reverting to
+		// type-based boot.
+		xmlDesc = removeAllPerDeviceBoot(xmlDesc)
 		xmlDesc = regexp.MustCompile(`<boot dev='[^']*'/>`).ReplaceAllString(xmlDesc, bootDeviceAttr(*req.BootOrder))
 	}
 	if req.Network != nil {
@@ -1200,6 +1204,7 @@ func (c *Connector) domainToVM(dom *libvirt.Domain) (models.VM, error) {
 		SerialPort:   serialPort,
 		GraphicsType: graphicsType,
 		BootOrder:    bootOrderFromXML(xmlDesc),
+		BootDisk:     bootDiskTargetFromXML(xmlDesc),
 	}
 
 	diskGB := extractDiskSize(xmlDesc)

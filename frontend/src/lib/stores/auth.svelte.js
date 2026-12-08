@@ -1310,6 +1310,8 @@ export const api = {
   getBootDevice: (vmId) => request(`/vms/${vmId}/boot`),
   setBootDevice: (vmId, device) =>
     request(`/vms/${vmId}/boot`, { method: 'POST', body: JSON.stringify({ device }) }),
+  setBootDisk: (vmId, target) =>
+    request(`/vms/${vmId}/boot-disk`, { method: 'POST', body: JSON.stringify({ target }) }),
 
   // --- system ---
   systemStatus: () => request('/system/status'),

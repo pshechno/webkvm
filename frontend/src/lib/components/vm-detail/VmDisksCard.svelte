@@ -36,6 +36,12 @@
         >
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-mono text-muted-foreground w-8">{disk.target}</span>
+            {#if vm?.boot_disk && disk.target === vm.boot_disk}
+              <span
+                class="text-[10px] px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary font-medium"
+                title={t('vmDetail.bootBadge')}>{t('vmDetail.bootBadge')}</span
+              >
+            {/if}
             <span
               class="text-xs px-1.5 py-0.5 rounded border {disk.device === 'cdrom'
                 ? 'border-accent/30 bg-accent/10 text-accent'

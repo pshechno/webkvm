@@ -400,6 +400,56 @@ func (h *Handler) SetBootDevice(w http.ResponseWriter, r *http.Request) {
 	jsonResp(w, http.StatusOK, map[string]string{"status": "boot device updated"})
 }
 
+// SetBootDisk pins the boot to one specific disk, e.g. {"target":"sdb"}.
+// Same persistence semantics and permission level as SetBootDevice; the
+// audit trail records the chosen target under vm.boot_disk_set.
+func (h *Handler) SetBootDisk(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		Target string `json:"target"`
+	}
+	if err := decodeBody(r, &req); err != nil {
+		jsonErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Target == "" {
+		jsonErr(w, http.StatusBadRequest, "target is required")
+		return
+	}
+	// Reject unknown targets (or cdroms) before touching libvirt: only
+	// real disks are valid per-device boot candidates.
+	vm, err := h.compute.GetDomain(id)
+	if err != nil {
+		if isNotFoundError(err) {
+			jsonErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	valid := false
+	for _, d := range vm.Disks {
+		if d.Target == req.Target && d.Device == "disk" {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		jsonErr(w, http.StatusBadRequest, "target must name an existing disk (not a cdrom)")
+		return
+	}
+	if err := h.compute.SetBootDisk(id, req.Target); err != nil {
+		if isNotFoundError(err) {
+			jsonErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.audit.Log(auditFor(r, "vm.boot_disk_set", id, map[string]interface{}{"target": req.Target}))
+	jsonResp(w, http.StatusOK, map[string]string{"status": "boot disk updated"})
+}
+
 // GetAutostart returns the libvirtd autostart flag for a VM.
 func (h *Handler) GetAutostart(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")

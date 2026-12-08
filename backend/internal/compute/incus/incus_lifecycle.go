@@ -219,6 +219,10 @@ func (b *IncusBackend) SetBootDevice(id string, device string) error {
 	return compute.ErrNotImplemented
 }
 
+func (b *IncusBackend) SetBootDisk(id, target string) error {
+	return fmt.Errorf("boot disk not applicable to containers: %w", compute.ErrNotImplemented)
+}
+
 func (b *IncusBackend) GetBootDevice(id string) (string, error) { return "", compute.ErrNotImplemented }
 func (b *IncusBackend) ValidateDomainDisks(id string) error     { return compute.ErrNotImplemented }
 

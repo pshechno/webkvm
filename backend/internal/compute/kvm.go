@@ -138,6 +138,7 @@ func (b *KVMBackend) SetBootDevice(id string, device string) error {
 	return b.lv.SetBootDevice(id, device)
 }
 func (b *KVMBackend) GetBootDevice(id string) (string, error) { return b.lv.GetBootDevice(id) }
+func (b *KVMBackend) SetBootDisk(id, target string) error     { return b.lv.SetBootDisk(id, target) }
 func (b *KVMBackend) ValidateDomainDisks(id string) error {
 	return b.lv.ValidateDomainDisks(id)
 }

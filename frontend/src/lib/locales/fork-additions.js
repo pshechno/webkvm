@@ -37,6 +37,8 @@ export const forkAdditions = {
         currentIso: 'Current: {name}',
         isoEjected: 'ISO ejected',
         noIsoAttached: 'No ISO attached',
+        bootDiskOption: 'Disk ({dev})',
+        bootBadge: 'Boot',
     },
     storage: {
         addIsoCatalog: 'Add ISO catalog',
@@ -107,6 +109,8 @@ export const forkAdditions = {
         currentIso: 'Actual: {name}',
         isoEjected: 'ISO expulsada',
         noIsoAttached: 'Sin ISO conectada',
+        bootDiskOption: 'Disco ({dev})',
+        bootBadge: 'Arranque',
     },
     storage: {
         addIsoCatalog: 'Añadir catálogo ISO',
@@ -179,6 +183,8 @@ export const forkAdditions = {
         currentIso: 'Actual: {name}',
         isoEjected: 'ISO expulsada',
         noIsoAttached: 'Sense ISO connectada',
+        bootDiskOption: 'Disc ({dev})',
+        bootBadge: 'Arrencada',
     },
     storage: {
         addIsoCatalog: 'Afegeix catàleg ISO',

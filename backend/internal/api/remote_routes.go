@@ -70,6 +70,7 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 		// disk, neither can reach outside the caller's pools.
 		r.Post("/move-storage", h.MoveVMStorage)
 		r.Post("/boot", h.SetBootDevice)
+		r.Post("/boot-disk", h.SetBootDisk)
 		r.Post("/autostart", h.SetAutostart)
 
 		r.Post("/snapshots", h.CreateSnapshot)
@@ -231,6 +232,7 @@ var vmRouteClasses = map[string]routeClass{
 	"POST /batch-clone":            classL,
 	"POST /move-storage":           classL,
 	"POST /boot":                   classA,
+	"POST /boot-disk":              classA,
 	"POST /autostart":              classA,
 	"POST /snapshots":              classA,
 	"DELETE /snapshots/{sid}":      classA,

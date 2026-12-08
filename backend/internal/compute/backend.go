@@ -368,6 +368,8 @@ type Backend interface {
 	GetDomainAutostart(id string) (bool, error)
 	SetBootDevice(id string, device string) error
 	GetBootDevice(id string) (string, error)
+	// SetBootDisk pins the boot to one specific disk (KVM only).
+	SetBootDisk(id, target string) error
 	ValidateDomainDisks(id string) error
 	GetDomainLog(id string, lines int) (string, error)
 	// ListIncusProfiles returns the profile names available on the Incus

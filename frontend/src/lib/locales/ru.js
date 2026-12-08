@@ -1286,6 +1286,8 @@ export default {
       eject: 'Извлечь',
       noIsoAttached: 'ISO не подключён',
       isoEjected: 'ISO извлечён',
+      bootDiskOption: 'Диск ({dev})',
+      bootBadge: 'Загрузка',
       ejectIsoOnShutdown: 'Извлекать ISO при выключении',
       ejectIsoOnShutdownHint:
         'Автоматически извлекает ISO из привода cdrom при выключении ВМ.',

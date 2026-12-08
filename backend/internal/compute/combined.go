@@ -202,6 +202,9 @@ func (c *Combined) SetBootDevice(id string, device string) error {
 func (c *Combined) GetBootDevice(id string) (string, error) {
 	return c.route(id).GetBootDevice(id)
 }
+func (c *Combined) SetBootDisk(id, target string) error {
+	return c.route(id).SetBootDisk(id, target)
+}
 func (c *Combined) ValidateDomainDisks(id string) error {
 	return c.route(id).ValidateDomainDisks(id)
 }

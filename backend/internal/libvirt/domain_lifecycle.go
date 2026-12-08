@@ -186,6 +186,11 @@ func (c *Connector) SetBootDevice(id string, device string) error {
 		return err
 	}
 
+	// libvirt forbids mixing the legacy <boot dev> style with per-device
+	// <boot order> elements, so switching back to type-based boot must
+	// strip any per-disk boot order set by SetBootDisk first.
+	xmlDesc = removeAllPerDeviceBoot(xmlDesc)
+
 	newBoot := fmt.Sprintf("<boot dev='%s'/>", xmlEscape(libvirtDev))
 	re := regexp.MustCompile(`<boot dev='[^']*'/>`)
 	if re.MatchString(xmlDesc) {
@@ -200,6 +205,59 @@ func (c *Connector) SetBootDevice(id string, device string) error {
 		nd.Free()
 	}
 	return err
+}
+
+// SetBootDisk pins the domain's boot to one specific disk: the legacy
+// <boot dev='…'/> element is removed from <os>, every other per-device
+// <boot order> is stripped (libvirt rejects mixing both boot styles) and
+// the chosen disk gets <boot order='1'/>. Only inactive (persistent) XML
+// is touched — like SetBootDevice, it takes effect on the next start.
+// Note: OVMF has no UEFI boot ROM for disks on an lsilogic controller, so
+// such a disk is invisible to the firmware's boot manager even with an
+// explicit order (see AttachDisk's SATA note in domain_devices.go).
+func (c *Connector) SetBootDisk(id, target string) error {
+	if !bootDiskTargetRE.MatchString(target) {
+		return fmt.Errorf("invalid disk target %q", target)
+	}
+
+	dom, err := c.lookupDomain(id)
+	if err != nil {
+		return err
+	}
+	defer dom.Free()
+
+	xmlDesc, err := dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
+	if err != nil {
+		return err
+	}
+
+	xmlDesc, err = setBootDiskXML(xmlDesc, target)
+	if err != nil {
+		return err
+	}
+
+	nd, err := c.defineDomain(xmlDesc, TrustedDomain)
+	if err == nil {
+		nd.Free()
+	}
+	return err
+}
+
+// GetBootDisk returns the target of the disk carrying the lowest
+// per-device <boot order>, or "" when the domain boots by device type
+// (legacy <boot dev> mode).
+func (c *Connector) GetBootDisk(id string) (string, error) {
+	dom, err := c.lookupDomain(id)
+	if err != nil {
+		return "", err
+	}
+	defer dom.Free()
+
+	xmlDesc, err := dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
+	if err != nil {
+		return "", err
+	}
+	return bootDiskTargetFromXML(xmlDesc), nil
 }
 
 // SetDomainAutostart toggles whether libvirtd will start this

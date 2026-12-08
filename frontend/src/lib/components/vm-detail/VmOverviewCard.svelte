@@ -15,6 +15,30 @@
     load,
   } = $props();
 
+  // Per-disk boot entries from the VM's disk list (real disks only — a
+  // cdrom keeps the legacy type-based boot).
+  const bootDiskOptions = $derived(
+    (vm?.disks || []).filter((d) => d.device === 'disk' && d.target)
+  );
+  // Value shown in the select: an explicit boot disk wins over the
+  // legacy type-based boot_order.
+  const bootValue = $derived(vm?.boot_disk ? `disk:${vm.boot_disk}` : bootDevice);
+
+  async function changeBoot(e) {
+    const val = e.target.value;
+    try {
+      if (val.startsWith('disk:')) {
+        await api.setBootDisk(vmId, val.slice(5));
+      } else {
+        await api.setBootDevice(vmId, val);
+      }
+      await load?.();
+    } catch (err) {
+      toast.error(err.message);
+      e.target.value = bootValue;
+    }
+  }
+
   function formatUptime(sec) {
     if (!sec || sec < 0) return '—';
     const d = Math.floor(sec / 86400);
@@ -138,18 +162,15 @@
       </div>
       <div class="flex items-center gap-2">
         <span class="text-muted-foreground shrink-0">{t('vmDetail.boot')}</span>
-        <select
-          bind:value={bootDevice}
-          onchange={() =>
-            api
-              .setBootDevice(vmId, bootDevice)
-              .then(() => load?.())
-              .catch((e) => toast.error(e.message))}
-          class="input !py-1 !text-xs w-auto"
-        >
+        <select value={bootValue} onchange={changeBoot} class="input !py-1 !text-xs w-auto">
           <option value="hd">{t('vmDetail.hardDisk')}</option>
           <option value="cdrom">{t('vmDetail.cdrom')}</option>
           <option value="network">{t('vmDetail.network')}</option>
+          {#each bootDiskOptions as d (d.target)}
+            <option value={'disk:' + d.target}
+              >{t('vmDetail.bootDiskOption', { dev: d.target })}</option
+            >
+          {/each}
         </select>
       </div>
     {/if}

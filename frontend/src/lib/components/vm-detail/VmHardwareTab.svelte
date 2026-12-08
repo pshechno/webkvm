@@ -148,6 +148,12 @@
     { value: 'disk', label: t('vmCreate.bootOrderDisk') },
     { value: 'cdrom', label: t('vmCreate.bootOrderCdrom') },
     { value: 'network', label: t('vmCreate.bootOrderNetwork') },
+    ...(vm.disks || [])
+      .filter((d) => d.device === 'disk' && d.target)
+      .map((d) => ({
+        value: 'disk:' + d.target,
+        label: t('vmDetail.bootDiskOption', { dev: d.target }),
+      })),
   ]);
 
   const quickRamPresets = [1024, 2048, 4096, 8192, 16384, 32768, 65536];
@@ -184,7 +190,7 @@
     }
     eOSType = vm.os_type || '';
     eOSVersion = vm.os_version || '';
-    eBootOrder = vm.boot_order || 'disk';
+    eBootOrder = vm.boot_disk ? `disk:${vm.boot_disk}` : vm.boot_order || 'disk';
     eAutostart = !!vm.autostart;
     eSelectedGroups = Array.isArray(vm.groups) ? [...vm.groups] : [];
     ePrivileged = vm.privileged;
@@ -214,6 +220,7 @@
     editSaving = true;
     try {
       const data = {};
+      let bootDiskTarget = '';
       if (eName !== vm.name) data.name = eName;
       if (eVcpus !== vm.vcpus) data.vcpus = eVcpus;
       if (eRamMB !== vm.ram_mb) {
@@ -251,7 +258,11 @@
         if (eWatchdog !== (vm.watchdog_enabled || false)) data.watchdog_enabled = eWatchdog;
         if (eFirmware !== (vm.chipset === 'i440fx' ? 'seabios' : vm.firmware || 'seabios'))
           data.firmware = eFirmware;
-        if (eBootOrder !== (vm.boot_order || 'disk')) data.boot_order = eBootOrder;
+        const curBoot = vm.boot_disk ? `disk:${vm.boot_disk}` : vm.boot_order || 'disk';
+        if (eBootOrder !== curBoot) {
+          if (eBootOrder.startsWith('disk:')) bootDiskTarget = eBootOrder.slice(5);
+          else data.boot_order = eBootOrder;
+        }
       } else {
         if (ePrivileged !== vm.privileged) data.privileged = ePrivileged;
         if (eNesting !== vm.nesting) data.nesting = eNesting;
@@ -261,6 +272,7 @@
       }
 
       await api.updateVM(vmId, data);
+      if (bootDiskTarget) await api.setBootDisk(vmId, bootDiskTarget);
 
       const oldGroups = Array.isArray(vm.groups) ? vm.groups : [];
       if (JSON.stringify(oldGroups.sort()) !== JSON.stringify([...eSelectedGroups].sort())) {
