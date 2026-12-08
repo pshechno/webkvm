@@ -12,6 +12,8 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
 
 ## [Unreleased]
 
+- New setting **Storage → External ISO directories** (`storage.iso_dirs`): absolute host directories scanned for `.iso`/`.img` files alongside the ISO pool. Files stay where they are and are attached in place by absolute path, so replacing a file with a same-named one takes effect on the next attach. External entries are marked in the ISO list, cannot be deleted or renamed through WebKVM, and non-admins may attach them because the directories join the media confinement roots (riding on the ISO pool permission). Unreadable directories are skipped with a warning. Docker installs need the directories bind-mounted into the container.
+
 ## [0.1.18] — 2026-12-07
 
 - Deleting a team now retires its name: access it used to grant through the legacy group list stays revoked, and a restart does not recreate the team. Creating a team with that name again clears the retirement.

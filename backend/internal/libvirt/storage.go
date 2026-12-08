@@ -476,6 +476,14 @@ func (c *Connector) mediaRoots(scope models.MediaScope) []string {
 			roots = append(roots, c.cfg.DiskPoolPath())
 		}
 	}
+	// External ISO directories (storage.iso_dirs) ride on the ISO pool
+	// permission: they are additional places non-admins may pull boot
+	// media from, configured by the same admin who owns the ISO pool
+	// setting. resolveMediaPath canonicalises with EvalSymlinks before
+	// comparing against these roots (fsutil.ResolveInRoots).
+	if allowed(config.ISOPoolName) {
+		roots = append(roots, isoDirs()...)
+	}
 	return roots
 }
 

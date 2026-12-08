@@ -739,6 +739,8 @@ func (h *Handler) ApplyLiveSettings(w http.ResponseWriter, r *http.Request) {
 			"server.rate_limit_enabled", "server.rate_limit_rps", "server.rate_limit_burst",
 			"network.vlan_aware_default",
 			"firewall.confirm_window_secs",
+			// storage.iso_dirs is consumed dynamically: libvirt re-reads it
+			// through the SetISODirs getter on every scan/attach.
 			"terminal.idle_timeout_min",
 			"branding.logo", "branding.favicon",
 			"metrics.prometheus_enabled", "metrics.allow_unauthenticated",
@@ -751,7 +753,8 @@ func (h *Handler) ApplyLiveSettings(w http.ResponseWriter, r *http.Request) {
 			"ha.firewall_peers", "ha.firewall_ssh_user", "ha.firewall_ssh_key",
 			"ha.firewall_known_hosts",
 			"cluster.libvirt_transport",
-			"modules.cluster_ha":
+			"modules.cluster_ha",
+			"storage.iso_dirs":
 			// Consumed dynamically per request, per operation, or via
 			// closure from h.settings; no in-process push hook needed.
 			applied = append(applied, k)

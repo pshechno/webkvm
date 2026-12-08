@@ -263,6 +263,21 @@ func DefaultSchema() Schema {
 			Default:       false,
 			HotReload:     true,
 		},
+		// --- Storage --------------------------------------------------------
+		{
+			Key:           "storage.iso_dirs",
+			Section:       "Storage",
+			Label:         "External ISO directories",
+			Description:   "Absolute directories on the host scanned for .iso/.img files in addition to the ISO pool. Files stay where they are and are attached in place (no upload, no copy into a pool), so replacing a file with a same-named one is picked up on the next attach. Applies immediately. Directories must exist and be readable by the webkvm service (root). Docker installs need the directories bind-mounted into the container.",
+			LabelES:       "Directorios externos de ISO",
+			LabelCA:       "Directoris externs d’ISO",
+			DescriptionES: "Directorios absolutos del host que se examinan en busca de archivos .iso/.img además del pool de ISO. Los archivos permanecen donde están y se conectan in situ (sin subida ni copia al pool), así que si se sustituye un archivo por otro homónimo se usa el nuevo en el próximo arranque. Se aplica de inmediato. Los directorios deben existir y ser legibles por el servicio webkvm (root). En Docker hay que montar los directorios en el contenedor.",
+			DescriptionCA: "Directoris absoluts de l’amfitrió que s’examinen per trobar fitxers .iso/.img a més del pool d’ISO. Els fitxers es queden on són i s’adjunten in situ (sense pujada ni còpia al pool), de manera que si se substitueix un fitxer per un d’homònim s’usa el nou en el següent arrencada. S’aplica immediatament. Els directoris han d’existir i ser llegibles pel servei webkvm (root). Amb Docker cal muntar els directoris dins del contenidor.",
+			Type:          FieldList,
+			Default:       []string{},
+			HotReload:     true,
+		},
+
 		// --- Backup ---------------------------------------------------------
 		// Re-added (Phase 1.7-bis-backup had removed the 3 old backup
 		// settings as unused, but cmd/server/main.go never stopped reading

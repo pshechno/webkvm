@@ -826,6 +826,9 @@ func main() {
 		netStore = nil
 	}
 	libvirt.SetNetStore(netStore)
+	// External ISO directories (storage.iso_dirs): re-read live on every
+	// scan/attach so hot-reloaded settings apply without a restart.
+	libvirt.SetISODirs(func() []string { return settingsStore.GetList("storage.iso_dirs") })
 	libvirt.SetNATChecker(firewall.HasNATRuleForBridge)
 	libvirt.SetFirewallReapply(func() error {
 		_, err := fwMgr.Apply()

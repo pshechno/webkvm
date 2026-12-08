@@ -12,6 +12,8 @@ Versión en inglés: [CHANGELOG.md](CHANGELOG.md).
 
 ## [Sin publicar]
 
+- Nuevo ajuste **Almacenamiento → Directorios externos de ISO** (`storage.iso_dirs`): directorios absolutos del host que se examinan en busca de archivos `.iso`/`.img` además del pool de ISO. Los archivos permanecen donde están y se conectan in situ por ruta absoluta, así que sustituir un archivo por otro homónimo surte efecto en la próxima conexión. Las entradas externas se marcan en la lista de ISO, no se pueden borrar ni renombrar desde WebKVM, y los no administradores pueden conectarlas porque los directorios se suman a las raíces de confinamiento de medios (bajo el permiso del pool de ISO). Los directorios ilegibles se omiten con un aviso. En Docker hay que montar los directorios en el contenedor.
+
 ## [0.1.18] — 2026-12-07
 
 - Borrar un equipo retira su nombre: el acceso que daba la lista de grupos heredada sigue revocado y un reinicio no recrea el equipo. Volver a crear un equipo con ese nombre levanta la retirada.

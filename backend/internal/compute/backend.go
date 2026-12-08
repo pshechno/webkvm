@@ -460,6 +460,11 @@ type Backend interface {
 	// is not a pool volume, such as an image cached outside any pool.
 	BackingDependentsOfPath(path string) ([]string, error)
 	GetISOs(poolName string) ([]models.ISOScanResult, error)
+	// GetExternalISOs lists .iso/.img files found directly inside the
+	// configured external ISO directories (storage.iso_dirs). These are
+	// not pool volumes: entries carry External=true, an empty Pool and
+	// cannot be renamed, moved or deleted through WebKVM.
+	GetExternalISOs() []models.ISOScanResult
 	RenameISO(oldName, newName, poolName string) error
 	DeleteISO(name, poolName string) error
 	// MoveDomainStorage relocates an instance's storage to another pool

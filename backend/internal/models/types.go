@@ -1286,6 +1286,12 @@ type ISOScanResult struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
 	Pool string `json:"pool"`
+	// External marks entries scanned from the configured external ISO
+	// directories (storage.iso_dirs) instead of a storage pool. The file
+	// stays in place and is attached by absolute path; it cannot be
+	// deleted or renamed through WebKVM.
+	External bool   `json:"external,omitempty"`
+	Dir      string `json:"dir,omitempty"`
 }
 
 // Role constants for the fixed 3-tier RBAC model.

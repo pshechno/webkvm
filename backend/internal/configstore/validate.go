@@ -3,6 +3,7 @@ package configstore
 import (
 	"fmt"
 	"net"
+	"path"
 	"regexp"
 	"strings"
 
@@ -20,6 +21,7 @@ var fieldValidators = map[string]func(Field, interface{}) string{
 	"server.tls_domain":    validateHostname,
 	"server.trusted_cidrs": validateCIDRList,
 	"ha.cp_group":          validateCPGroup,
+	"storage.iso_dirs":     validateDirList,
 	"branding.logo":        validateMediaRef,
 	"branding.favicon":     validateMediaRef,
 }
@@ -105,6 +107,43 @@ func validateCIDRList(_ Field, v interface{}) string {
 			continue
 		}
 		return fmt.Sprintf("%q is not a valid CIDR or IP", entry)
+	}
+	return ""
+}
+
+// validateDirList checks that every entry in a list field is an absolute
+// directory path on the host: no relative paths, no ".." segments, not the
+// root "/" itself, and no newline characters (which would corrupt the
+// JSON contract and any future line-oriented export). Trailing slashes
+// and duplicate entries are tolerated; the consumer deduplicates.
+func validateDirList(_ Field, v interface{}) string {
+	list := toStringSlice(v)
+	seen := map[string]bool{}
+	for _, raw := range list {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return "contains an empty entry"
+		}
+		if strings.ContainsAny(entry, "\n\r") {
+			return fmt.Sprintf("%q contains a line break", entry)
+		}
+		if !path.IsAbs(entry) {
+			return fmt.Sprintf("%q must be an absolute path", entry)
+		}
+		if entry == "/" {
+			return "the root directory / is not allowed"
+		}
+		clean := path.Clean(entry)
+		// Check the raw path, not the cleaned one: Clean absorbs "..".
+		for _, seg := range strings.Split(entry, "/") {
+			if seg == ".." {
+				return fmt.Sprintf("%q must not contain \"..\" segments", entry)
+			}
+		}
+		if seen[clean] {
+			return fmt.Sprintf("%q is listed more than once", entry)
+		}
+		seen[clean] = true
 	}
 	return ""
 }

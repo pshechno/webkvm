@@ -336,6 +336,9 @@ func (b *KVMBackend) BackingDependentsOfPath(path string) ([]string, error) {
 func (b *KVMBackend) GetISOs(poolName string) ([]models.ISOScanResult, error) {
 	return b.lv.GetISOs(poolName)
 }
+func (b *KVMBackend) GetExternalISOs() []models.ISOScanResult {
+	return b.lv.GetExternalISOs()
+}
 func (b *KVMBackend) RenameISO(oldName, newName, poolName string) error {
 	if err := b.lv.RenameISO(oldName, newName, poolName); err != nil {
 		if errors.Is(err, libvirt.ErrVolumeNotFound) {

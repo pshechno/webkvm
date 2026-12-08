@@ -44,10 +44,38 @@ func (h *Handler) ListISOs(w http.ResponseWriter, r *http.Request) {
 		}
 		isos = append(isos, poolISOs...)
 	}
+	// External ISO directories (storage.iso_dirs) are appended only to
+	// the aggregate listing: their entries are not pool volumes (empty
+	// Pool), so per-pool queries stay untouched.
+	isos = append(isos, h.compute.GetExternalISOs()...)
 	if isos == nil {
 		isos = []models.ISOScanResult{}
 	}
 	jsonResp(w, http.StatusOK, isos)
+}
+
+// rejectExternalISO answers 400 when `name` only exists in the configured
+// external ISO directories (not as a pool volume): those files stay on the
+// host and are managed outside WebKVM.
+func (h *Handler) rejectExternalISO(w http.ResponseWriter, pool, name string) bool {
+	// A pool volume with the same name wins: the request targets the
+	// pool, and only files that exist solely in an external directory
+	// are refused.
+	if poolIsos, err := h.compute.GetISOs(pool); err == nil {
+		for _, iso := range poolIsos {
+			if iso.Name == name {
+				return false
+			}
+		}
+	}
+	for _, ext := range h.compute.GetExternalISOs() {
+		if ext.Name != name {
+			continue
+		}
+		jsonErr(w, http.StatusBadRequest, "external ISO: the file lives in a storage.iso_dirs directory and cannot be deleted or renamed from WebKVM")
+		return true
+	}
+	return false
 }
 
 func (h *Handler) DeleteISO(w http.ResponseWriter, r *http.Request) {
@@ -62,6 +90,9 @@ func (h *Handler) DeleteISO(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.poolVisibleTo(r, pool) {
 		jsonErr(w, http.StatusForbidden, "access denied to storage pool")
+		return
+	}
+	if h.rejectExternalISO(w, pool, name) {
 		return
 	}
 	if atts, err := h.compute.FindVolumeAttachments(pool, name); err == nil && len(atts) > 0 {
@@ -91,6 +122,9 @@ func (h *Handler) RenameISO(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.poolVisibleTo(r, pool) {
 		jsonErr(w, http.StatusForbidden, "access denied to storage pool")
+		return
+	}
+	if h.rejectExternalISO(w, pool, name) {
 		return
 	}
 	var req struct {

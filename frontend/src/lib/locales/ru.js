@@ -1363,6 +1363,8 @@ export default {
       emptyHint: 'Загрузите первое изображение, чтобы использовать его как аватар, логотип или обложку ВМ.',
     },
     storage: {
+      isoExternal: 'Внешний каталог',
+      isoExternalBadge: 'Внешний',
       title: 'Хранилище',
       pools: 'Пулы',
       volumes: 'Томы',
@@ -2137,6 +2139,7 @@ export default {
       revokeSessionsDone: '{name} разлогинен везде',
     },
     settings: {
+      field_storage_iso_dirs: 'Внешние каталоги ISO',
       field_server_bind_addr: 'Адрес привязки',
       field_server_port: 'Порт',
       field_server_public_host: 'Публичный хост',

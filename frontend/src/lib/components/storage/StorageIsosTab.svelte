@@ -406,35 +406,46 @@
               <div class="flex items-center gap-2 text-[11px] text-muted-foreground font-mono">
                 <span>{bytesToStr(iso.size)}</span>
                 <span>•</span>
-                <span>{t('storage.poolLabelShort')} {iso.pool || '—'}</span>
+                {#if iso.external}
+                  <span title={iso.dir}>{t('storage.isoExternal')}</span>
+                {:else}
+                  <span>{t('storage.poolLabelShort')} {iso.pool || '—'}</span>
+                {/if}
               </div>
             </div>
           </div>
           <div class="flex items-center gap-1 shrink-0">
-            <button
-              onclick={() => openRenameISO(iso)}
-              class="p-1.5 rounded-md text-muted-foreground hover:text-accent hover:bg-muted"
-              aria-label={`${t('storage.rename')} ${iso.name}`}
-            >
-              <Icon name="pencil" size={15} />
-            </button>
-            {#if canMoveTo('iso', iso.pool || isoTargetPool)}
-              <button
-                onclick={() => openMoveIso(iso.pool || isoTargetPool, iso.name)}
-                class="p-1.5 rounded-md text-muted-foreground hover:text-accent hover:bg-muted"
-                aria-label={`${t('storage.moveVolume')} ${iso.name}`}
-                title={t('storage.moveVolume')}
+            {#if iso.external}
+              <span
+                class="text-[10px] font-medium uppercase tracking-wide px-1.5 py-0.5 rounded-full bg-info/10 text-info"
+                title={iso.dir}>{t('storage.isoExternalBadge')}</span
               >
-                <Icon name="arrowRightLeft" size={15} />
+            {:else}
+              <button
+                onclick={() => openRenameISO(iso)}
+                class="p-1.5 rounded-md text-muted-foreground hover:text-accent hover:bg-muted"
+                aria-label={`${t('storage.rename')} ${iso.name}`}
+              >
+                <Icon name="pencil" size={15} />
+              </button>
+              {#if canMoveTo('iso', iso.pool || isoTargetPool)}
+                <button
+                  onclick={() => openMoveIso(iso.pool || isoTargetPool, iso.name)}
+                  class="p-1.5 rounded-md text-muted-foreground hover:text-accent hover:bg-muted"
+                  aria-label={`${t('storage.moveVolume')} ${iso.name}`}
+                  title={t('storage.moveVolume')}
+                >
+                  <Icon name="arrowRightLeft" size={15} />
+                </button>
+              {/if}
+              <button
+                onclick={() => deleteISO(iso)}
+                class="p-1.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10"
+                aria-label={`${t('common.delete')} ${iso.name}`}
+              >
+                <Icon name="trash" size={15} />
               </button>
             {/if}
-            <button
-              onclick={() => deleteISO(iso)}
-              class="p-1.5 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10"
-              aria-label={`${t('common.delete')} ${iso.name}`}
-            >
-              <Icon name="trash" size={15} />
-            </button>
           </div>
         </div>
       {/each}

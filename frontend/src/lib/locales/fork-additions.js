@@ -47,6 +47,11 @@ export const forkAdditions = {
         externalPoolTip:
           'Files in this folder belong to you: webkvm does not copy them, and deleting the pool leaves them on disk.',
         deleteExternalKeepFiles: 'The folder and its files will remain on disk.',
+        isoExternal: 'External directory',
+        isoExternalBadge: 'External',
+    },
+    settings: {
+        field_storage_iso_dirs: 'External ISO directories',
     },
     errors: {
         networkUnreachable: "Can't reach the server. Check your connection and try again.",
@@ -120,6 +125,11 @@ export const forkAdditions = {
         externalPoolTip:
           'Los archivos de esta carpeta son suyos: webkvm no los copia y al eliminar el grupo no los borra.',
         deleteExternalKeepFiles: 'La carpeta y sus archivos permanecerán en el disco.',
+        isoExternal: 'Directorio externo',
+        isoExternalBadge: 'Externa',
+    },
+    settings: {
+        field_storage_iso_dirs: 'Directorios externos de ISO',
     },
     errors: {
         networkUnreachable: 'No se puede conectar con el servidor. Comprueba la conexión e inténtalo de nuevo.',
@@ -193,6 +203,11 @@ export const forkAdditions = {
         externalPoolTip:
           'Els fitxers d’aquesta carpeta són seus: webkvm no els copia i en suprimir el grup no els esborra.',
         deleteExternalKeepFiles: 'La carpeta i els seus fitxers romandran al disc.',
+        isoExternal: 'Directori extern',
+        isoExternalBadge: 'Externa',
+    },
+    settings: {
+        field_storage_iso_dirs: 'Directoris externs d’ISO',
     },
     errors: {
         networkUnreachable: 'No es pot connectar amb el servidor. Comprova la connexió i torna-ho a provar.',

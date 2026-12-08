@@ -341,6 +341,7 @@ func (b *IncusBackend) BackingDependentsOfPath(path string) ([]string, error) {
 func (b *IncusBackend) GetISOs(poolName string) ([]models.ISOScanResult, error) {
 	return nil, compute.ErrNotImplemented
 }
+func (b *IncusBackend) GetExternalISOs() []models.ISOScanResult { return nil }
 func (b *IncusBackend) RenameISO(oldName, newName, poolName string) error {
 	return compute.ErrNotImplemented
 }
