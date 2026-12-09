@@ -84,12 +84,21 @@ func (h *Handler) poolNameOfPath(path string) (string, bool) {
 // validateDiskSourceForCaller is validateDiskSourcePath plus the per-caller
 // rules: the target must be a regular file (never a device node, socket or
 // FIFO, for any role), and a non-admin may only use files inside pools their
-// ACL allows.
-func (h *Handler) validateDiskSourceForCaller(r *http.Request, path string) error {
+// ACL allows. A cdrom may additionally source an image in place from the
+// configured external ISO directories (validateCdromSourcePath); those dirs
+// are admin-curated read-only media, so pool visibility does not apply to
+// them — the libvirt mediaRoots confinement still bounds every attach.
+func (h *Handler) validateDiskSourceForCaller(r *http.Request, path string, device string) error {
 	if path == "" {
 		return nil
 	}
-	safePath, err := h.validateDiskSourcePath(path)
+	var safePath string
+	var err error
+	if device == "cdrom" {
+		safePath, err = h.validateCdromSourcePath(path)
+	} else {
+		safePath, err = h.validateDiskSourcePath(path)
+	}
 	if err != nil {
 		return err
 	}
@@ -102,7 +111,13 @@ func (h *Handler) validateDiskSourceForCaller(r *http.Request, path string) erro
 	}
 	if _, role, _ := audit.FromRequest(r); role != models.RoleAdmin {
 		pool, ok := h.poolNameOfPath(safePath)
-		if !ok || !h.poolVisibleTo(r, pool) {
+		if ok {
+			if !h.poolVisibleTo(r, pool) {
+				return fmt.Errorf("source path %q is not inside a storage pool available to this user", path)
+			}
+		} else if device != "cdrom" {
+			// Not a pool volume: only cdrom images from the configured
+			// external ISO directories may skip the pool ACL.
 			return fmt.Errorf("source path %q is not inside a storage pool available to this user", path)
 		}
 	}

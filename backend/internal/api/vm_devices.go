@@ -167,7 +167,7 @@ func (h *Handler) CreateDisk(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			if err := h.validateDiskSourceForCaller(r, req.Source); err != nil {
+			if err := h.validateDiskSourceForCaller(r, req.Source, req.Device); err != nil {
 				jsonErr(w, http.StatusForbidden, err.Error())
 				return
 			}
@@ -391,7 +391,19 @@ func (h *Handler) UpdateDisk(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := h.validateDiskSourceForCaller(r, req.Source); err != nil {
+	// Resolve the device type first: a cdrom may source its image from the
+	// configured external ISO directories, so the caller validation needs
+	// to know the device before it picks the rule set.
+	device := ""
+	if vm, err := h.compute.GetDomain(id); err == nil {
+		for _, d := range vm.Disks {
+			if d.Target == dev {
+				device = d.Device
+				break
+			}
+		}
+	}
+	if err := h.validateDiskSourceForCaller(r, req.Source, device); err != nil {
 		jsonErr(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -402,15 +414,6 @@ func (h *Handler) UpdateDisk(w http.ResponseWriter, r *http.Request) {
 	// ISO pool — must keep working while one ISO serves many VMs. If the
 	// domain cannot be read, device stays empty and only the pool-purpose
 	// half of the exemption applies.
-	device := ""
-	if vm, err := h.compute.GetDomain(id); err == nil {
-		for _, d := range vm.Disks {
-			if d.Target == dev {
-				device = d.Device
-				break
-			}
-		}
-	}
 	if !h.sourceMayBeShared(device, req.Source) {
 		if err := h.checkSourceNotAttachedElsewhere(id, req.Source, req.Force); err != nil {
 			jsonErr(w, http.StatusConflict, err.Error())

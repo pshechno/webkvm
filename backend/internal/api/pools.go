@@ -170,6 +170,50 @@ func (h *Handler) validateDiskSourcePath(path string) (string, error) {
 	return "", fmt.Errorf("source path %q is not inside a known storage pool", path)
 }
 
+// validateCdromSourcePath is validateDiskSourcePath plus the configured
+// external ISO directories (storage.iso_dirs): a cdrom may attach an
+// image in place from those directories — the ISO-sources feature — even
+// though they are not libvirt pools. Only .iso/.img regular files
+// qualify, so a data disk can still never leave the pool perimeter.
+// Fail-closed: the path is cleaned and symlink-resolved before the
+// root comparison, exactly like the pool loop above.
+func (h *Handler) validateCdromSourcePath(path string) (string, error) {
+	safePath, poolErr := h.validateDiskSourcePath(path)
+	if poolErr == nil {
+		return safePath, nil
+	}
+	cleanPath := filepath.Clean(path)
+	if !filepath.IsAbs(cleanPath) || strings.Contains(cleanPath, "..") || strings.Contains(path, "..") {
+		return "", fmt.Errorf("invalid source path: absolute path without traversal required")
+	}
+	resolved, err := filepath.Abs(cleanPath)
+	if err != nil {
+		return "", fmt.Errorf("invalid source path")
+	}
+	if real, rerr := h.evalSymlinks(resolved); rerr == nil {
+		resolved = filepath.Clean(real)
+	}
+	ext := strings.ToLower(filepath.Ext(resolved))
+	if ext != ".iso" && ext != ".img" {
+		return "", fmt.Errorf("external ISO directories serve .iso/.img files only; %q is not one", path)
+	}
+	for _, dir := range h.settings.GetList("storage.iso_dirs") {
+		if dir == "" {
+			continue
+		}
+		base := filepath.Clean(dir)
+		if realBase, berr := h.evalSymlinks(base); berr == nil {
+			base = filepath.Clean(realBase)
+		}
+		rel, err := filepath.Rel(base, resolved)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return resolved, nil
+	}
+	return "", fmt.Errorf("source path %q must be inside a storage pool or a configured external ISO directory", path)
+}
+
 // resolveVolumeFromSource maps an absolute disk source path back to its
 // (pool, volumeName) pair, so guards that only know the path (FindVolume
 // // Attachments) can be applied. Returns ok=false when the path is not a
