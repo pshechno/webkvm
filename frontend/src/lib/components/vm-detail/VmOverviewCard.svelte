@@ -12,6 +12,7 @@
     isContainerVm = false,
     bootDevice = $bindable('hd'),
     openEditTab,
+    onChangeIso,
     load,
   } = $props();
 
@@ -23,6 +24,18 @@
   // Value shown in the select: an explicit boot disk wins over the
   // legacy type-based boot_order.
   const bootValue = $derived(vm?.boot_disk ? `disk:${vm.boot_disk}` : bootDevice);
+
+  // Quick ISO switch: the (first) cdrom of the VM. Fork feature restored
+  // after the upstream merge dropped the old overview ISO row — the full
+  // Change-ISO dialog (with external ISO directories) lives in the
+  // orchestrator and is reused through onChangeIso.
+  const cdrom = $derived((vm?.disks || []).find((d) => d.device === 'cdrom'));
+  const cdromName = $derived.by(() => {
+    const src = cdrom?.source || '';
+    if (!src || src === '.') return '';
+    const idx = src.lastIndexOf('/');
+    return idx >= 0 ? src.slice(idx + 1) : src;
+  });
 
   async function changeBoot(e) {
     const val = e.target.value;
@@ -173,6 +186,21 @@
           {/each}
         </select>
       </div>
+      {#if !isContainerVm && cdrom}
+        <div class="flex items-center gap-2">
+          <span class="text-muted-foreground shrink-0">{t('vmDetail.iso')}</span>
+          <span class="text-sm truncate max-w-[240px]" title={cdromName || t('vmDetail.ejectNoIso')}
+            >{cdromName || t('vmDetail.ejectNoIso')}</span
+          >
+          {#if onChangeIso}
+            <button
+              onclick={() => onChangeIso?.(cdrom)}
+              class="text-xs text-accent hover:text-accent-hover px-2 py-1 rounded hover:bg-muted"
+              >{t('vmDetail.changeIso')}</button
+            >
+          {/if}
+        </div>
+      {/if}
     {/if}
   </div>
 </BlockCard>

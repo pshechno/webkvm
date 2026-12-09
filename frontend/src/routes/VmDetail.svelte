@@ -1940,6 +1940,11 @@
               activeSection = 'hardware';
               hardwareTabRef?.openEditTab(tab);
             }}
+            onChangeIso={(disk) => {
+              cISOTarget = disk.target;
+              cISOSource = disk.source || '';
+              showChangeISO = true;
+            }}
             {load}
           />
           <VmMetricsTab
