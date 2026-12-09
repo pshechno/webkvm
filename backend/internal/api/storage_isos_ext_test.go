@@ -147,3 +147,40 @@ func TestDeleteISOExternalRefused(t *testing.T) {
 		t.Fatalf("pool-volume delete status = %d deleted=%v", w2.Code, be2.deleted)
 	}
 }
+
+func TestListISOsDedupesPoolCoveredExternal(t *testing.T) {
+	extDir := filepath.Join(t.TempDir(), "isg-iso-release")
+	// A dir pool already serves this directory: the aggregated listing
+	// must show each file once (the pool entry wins), not pool + external
+	// copies of the same path.
+	be := &isoExtBackend{
+		pools:    []models.StoragePool{{Name: "isg-iso-release", Path: extDir, Purpose: compute.PoolPurposeISO}},
+		poolISOs: []models.ISOScanResult{{Path: extDir + "/same.iso", Name: "same.iso", Pool: "isg-iso-release"}},
+		external: []models.ISOScanResult{
+			{Path: extDir + "/same.iso", Name: "same.iso", External: true, Dir: extDir},
+			{Path: extDir + "/other.iso", Name: "other.iso", External: true, Dir: extDir},
+		},
+	}
+	h := newISOExtHandler(t, be)
+
+	w := isoExtRequest(h, http.MethodGet, "/api/storage/isos")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	isos := decodeISOList(t, w)
+	if len(isos) != 2 {
+		t.Fatalf("got %d entries (%+v), want 2", len(isos), isos)
+	}
+	poolCount, otherCount := 0, 0
+	for _, iso := range isos {
+		if iso.Name == "same.iso" && !iso.External {
+			poolCount++
+		}
+		if iso.Name == "other.iso" && iso.External {
+			otherCount++
+		}
+	}
+	if poolCount != 1 || otherCount != 1 {
+		t.Fatalf("dedup wrong: poolCount=%d otherCount=%d (%+v)", poolCount, otherCount, isos)
+	}
+}

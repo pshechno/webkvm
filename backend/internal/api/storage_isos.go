@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -46,12 +47,40 @@ func (h *Handler) ListISOs(w http.ResponseWriter, r *http.Request) {
 	}
 	// External ISO directories (storage.iso_dirs) are appended only to
 	// the aggregate listing: their entries are not pool volumes (empty
-	// Pool), so per-pool queries stay untouched.
-	isos = append(isos, h.compute.GetExternalISOs()...)
+	// Pool), so per-pool queries stay untouched. An external entry whose
+	// path is already covered by a pool volume — a dir pool pointing at
+	// a configured directory — is skipped: the same file must not be
+	// listed twice, or every keyed ISO list in the UI collides
+	// (svelte each_key_duplicate kills the whole render).
+	poolPaths := make(map[string]struct{}, len(isos))
+	for _, iso := range isos {
+		poolPaths[h.canonicalPath(iso.Path)] = struct{}{}
+	}
+	for _, ext := range h.compute.GetExternalISOs() {
+		if _, dup := poolPaths[h.canonicalPath(ext.Path)]; dup {
+			continue
+		}
+		isos = append(isos, ext)
+	}
 	if isos == nil {
 		isos = []models.ISOScanResult{}
 	}
 	jsonResp(w, http.StatusOK, isos)
+}
+
+// canonicalPath best-effort normalizes a path for duplicate detection:
+// symlink-resolved on the local host, lexically cleaned everywhere (on a
+// remote node the file is not on this host, so symlinks stay unresolved).
+func (h *Handler) canonicalPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if !h.isRemote() {
+		if real, err := h.evalSymlinks(p); err == nil {
+			return filepath.Clean(real)
+		}
+	}
+	return filepath.Clean(p)
 }
 
 // rejectExternalISO answers 400 when `name` only exists in the configured
