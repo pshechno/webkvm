@@ -39,6 +39,9 @@ func TestGetExternalISOs(t *testing.T) {
 	if !e.External || e.Pool != "" || e.Dir != dir || e.Name != "ubuntu.iso" || e.Size != 10 {
 		t.Fatalf("entry = %+v", e)
 	}
+	if e.Modified <= 0 {
+		t.Fatalf("entry missing mtime: %+v", e)
+	}
 
 	// No getter wired: no external entries.
 	SetISODirs(nil)

@@ -98,6 +98,7 @@ func (c *Connector) GetExternalISOs() []models.ISOScanResult {
 				Path:     full,
 				Name:     e.Name(),
 				Size:     info.Size(),
+				Modified: info.ModTime().Unix(),
 				Pool:     "",
 				External: true,
 				Dir:      dir,

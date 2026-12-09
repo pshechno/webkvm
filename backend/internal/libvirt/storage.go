@@ -1075,11 +1075,18 @@ func (c *Connector) GetISOs(poolName string) ([]models.ISOScanResult, error) {
 		if poolPath != "" && !strings.HasPrefix(name, "/") {
 			fullPath = poolPath + "/" + name
 		}
+		// Best-effort mtime for the "date modified" sort in ISO pickers:
+		// libvirt volume info has no timestamp, so stat the backing file.
+		var modified int64
+		if fi, serr := os.Stat(fullPath); serr == nil {
+			modified = fi.ModTime().Unix()
+		}
 		result = append(result, models.ISOScanResult{
-			Path: fullPath,
-			Name: name,
-			Size: int64(info.Capacity),
-			Pool: poolName,
+			Path:     fullPath,
+			Name:     name,
+			Size:     int64(info.Capacity),
+			Modified: modified,
+			Pool:     poolName,
 		})
 		vols[i].Free()
 	}

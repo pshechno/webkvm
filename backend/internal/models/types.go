@@ -1286,6 +1286,9 @@ type ISOScanResult struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
 	Pool string `json:"pool"`
+	// Modified is the file's mtime as unix seconds (0 when unknown). It
+	// backs the "date modified" sort in the ISO pickers.
+	Modified int64 `json:"modified,omitempty"`
 	// External marks entries scanned from the configured external ISO
 	// directories (storage.iso_dirs) instead of a storage pool. The file
 	// stays in place and is attached by absolute path; it cannot be

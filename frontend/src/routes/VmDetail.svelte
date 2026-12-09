@@ -44,6 +44,7 @@
   import VmOverviewCard from '$lib/components/vm-detail/VmOverviewCard.svelte';
   import VmHardwareTab from '$lib/components/vm-detail/VmHardwareTab.svelte';
   import VmDisksCard from '$lib/components/vm-detail/VmDisksCard.svelte';
+  import IsoPicker from '$lib/components/vm-detail/IsoPicker.svelte';
   import VmSharedFoldersCard from '$lib/components/vm-detail/VmSharedFoldersCard.svelte';
   import VmNetCard from '$lib/components/vm-detail/VmNetCard.svelte';
   import VmUsbCard from '$lib/components/vm-detail/VmUsbCard.svelte';
@@ -2776,11 +2777,7 @@
         <div>
           <label for="adisk-iso" class="block text-sm font-medium mb-1.5">{t('vmDetail.iso')}</label
           >
-          <select id="adisk-iso" bind:value={aDiskISO} class="input">
-            <option value="">{t('vmDetail.empty')}</option>
-            {#each isos as iso (iso.path || iso.name)}<option value={iso.path}>{iso.name}</option
-              >{/each}
-          </select>
+          <IsoPicker bind:value={aDiskISO} {isos} allowEmpty emptyLabel={t('vmDetail.empty')} />
         </div>
       {/if}
       {#if aDiskDevice === 'disk' || aDiskDevice === 'existing' || aDiskDevice === 'zvol'}
@@ -2844,11 +2841,7 @@
     </Dialog.Header>
     <div>
       <label for="ciso-src" class="block text-sm font-medium mb-1.5">{t('vmDetail.iso')}</label>
-      <select id="ciso-src" bind:value={cISOSource} class="input">
-        <option value="">{t('vmDetail.ejectNoIso')}</option>
-        {#each isos as iso (iso.path || iso.name)}<option value={iso.path}>{iso.name}</option
-          >{/each}
-      </select>
+      <IsoPicker bind:value={cISOSource} {isos} allowEmpty emptyLabel={t('vmDetail.ejectNoIso')} />
     </div>
     <Dialog.Footer class="gap-2">
       <Button
