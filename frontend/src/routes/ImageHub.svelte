@@ -1016,7 +1016,7 @@
           </div>
         {:else}
           <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {#each filteredISOs as iso (iso.name + (iso.pool || ''))}
+            {#each filteredISOs as iso (iso.path || (iso.pool || '') + iso.name)}
               <div
                 class="flex flex-col justify-between rounded-2xl border border-border bg-card p-4 hover:border-accent/40 transition-all"
               >

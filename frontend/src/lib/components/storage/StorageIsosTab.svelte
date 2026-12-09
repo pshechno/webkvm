@@ -389,7 +389,7 @@
     <EmptyState compact icon="disc" title={t('storage.noIsos')} />
   {:else}
     <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-      {#each filteredISOs as iso (iso.name + (iso.pool || ''))}
+      {#each filteredISOs as iso (iso.path || (iso.pool || '') + iso.name)}
         <div
           class="flex items-center justify-between p-3.5 rounded-xl border border-border bg-background shadow-xs"
         >
